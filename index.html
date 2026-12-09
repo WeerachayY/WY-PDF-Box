@@ -772,7 +772,7 @@ function saveSettings(){
   try{ localStorage.setItem(SETTINGS_KEY, JSON.stringify({tool,lastDrawTool,color,recent,sizes,textFont,textBold,snapQ,viewMode,backupOn,shapeKind,shapeFill,shapeFillColor,textBg,userName,markColors})); }catch(e){}
 }
 
-const APP_VERSION = '3.2.0-beta.1';
+const APP_VERSION = '3.3.0-beta.1';
 const $ = id => document.getElementById(id);
 const viewerEl=$('viewer'), wrap=$('pageWrap'),
       pdfCv=$('pdfCanvas'), ovCv=$('ovCanvas'), octx=ovCv.getContext('2d'), txtIn=$('txtIn'),
@@ -832,7 +832,7 @@ function leaveTab(){
   if(fieldEd) commitField();
   if(polyDraft) finishPoly();
   placing=null; crossArm=null;
-  if(selText||selImg||selShape){ selText=null; selImg=null; selShape=null; redrawOverlay(); }
+  if(selText||selImg||selShape||selMulti){ selText=null; selImg=null; selShape=null; selMulti=null; redrawOverlay(); }
   stashTab();
   slotIO.disconnect(); nearSlots.clear();
   slots.forEach(freeSlot);
@@ -2024,7 +2024,7 @@ function attachWrap(i){
   const to=slots[i]; if(!to||to.el.contains(wrap)) return false;
   if(fieldEd) commitField();
   if(polyDraft) finishPoly();
-  if(selText||selImg||textSel||selShape){ selText=null; selImg=null; textSel=null; selShape=null; redrawOverlay(); }
+  if(selText||selImg||textSel||selShape||selMulti){ selText=null; selImg=null; textSel=null; selShape=null; selMulti=null; redrawOverlay(); }
   const from=slots.find(sl=>sl.el.contains(wrap));
   if(from&&pdfCv.width>1){
     from.cp.width=pdfCv.width; from.cp.height=pdfCv.height; from.cp.getContext('2d').drawImage(pdfCv,0,0);
@@ -2264,7 +2264,7 @@ function rotHandle(a){
 }
 function onHandle(h,pos,f=1.6){ return Math.hypot(pos.x-h.x,pos.y-h.y)<=h.r*f; }
 const rightAngle=d=>{ const m=((d%90)+90)%90; return m<.05||m>89.95; };
-function drawSelection(ctx){ drawImgSelection(ctx); drawTextSelection(ctx); drawShapeSelection(ctx); }
+function drawSelection(ctx){ drawImgSelection(ctx); drawTextSelection(ctx); drawShapeSelection(ctx); drawMultiSelection(ctx); }
 function drawTextSelection(ctx){
   const p=pages[current];
   if(!selText||!p||!p.annots.includes(selText)){ selText=null; return; }
@@ -2623,6 +2623,7 @@ function startSelect(e,p,pos){
     drawing={type:'rot', a, c, a0:Math.atan2(pos.y-c.y,pos.x-c.x), r0:a.rot||0, ox:a.x, oy:a.y, moved:false};
     rotLive={a}; drawPid=e.pointerId; return true;
   };
+  { const r=multiDown(e,p,pos,touch); if(r!==null) return r; }
   if(selImg&&p.annots.includes(selImg)){
     const a=selImg;
     if(onHandle(imgDelHandle(a),pos,1.3)){ deleteSelImg(); return false; }
@@ -2642,15 +2643,28 @@ function startSelect(e,p,pos){
   if(selShape&&p.annots.includes(selShape)){ const r=shapeHandleDown(e,p,pos,touch); if(r!==null) return r; }
   const hit=hitObj(p,pos);
   if(!hit&&(e.ctrlKey||e.metaKey)){ const l=linkAt(p,pos); if(l){ followLink(p,l); return false; } }   // Ctrl+click follows a link
+  if(hit&&e.shiftKey){                                // Shift+click: add to / take from the selection
+    let cur=selectedList(); const add=groupOf(p,hit);
+    cur=add.every(a=>cur.includes(a))?cur.filter(a=>!add.includes(a)):[...cur,...add.filter(a=>!cur.includes(a))];
+    if(textSel) textSel=null;
+    selectSet(cur); redrawOverlay(); return false;
+  }
   if(!hit){
-    if(selText||selImg||selShape){ selText=null; selImg=null; selShape=null; redrawOverlay(); }
+    if(selText||selImg||selShape||selMulti){ selText=null; selImg=null; selShape=null; selMulti=null; redrawOverlay(); }
     const L=pageTextSync(p), u=L?unitAt(L,pos):-1;
     if(u>=0) return startTextSel(e,p,pos,L,u);       // on the page's own text: select it
     if(textSel){ textSel=null; redrawOverlay(); }
     return 'pan';
   }
   if(textSel){ textSel=null; }
+  const grp=groupOf(p,hit);
+  if(grp.length>1){                                  // a piece of a group picks the whole group
+    selectSet(grp); redrawOverlay();
+    drawing={type:'move', list:grp, geos:grp.map(geomOf), sx:pos.x, sy:pos.y, moved:false, sid:e.pointerId};
+    drawPid=e.pointerId; return true;
+  }
   const wasSel=hit===selText||hit===selImg;
+  selMulti=null;
   selImg=hit.type==='img'?hit:null; selText=hit.type==='text'?hit:null; selShape=hit.type==='shape'?hit:null;
   redrawOverlay(); updateSizeUI();
   drawing={type:'move', a:hit, sx:pos.x, sy:pos.y, ox:hit.x, oy:hit.y, geo:geomOf(hit), moved:false, wasSel:wasSel&&hit.type==='text', sid:e.pointerId};
@@ -2678,6 +2692,8 @@ function hoverSelect(pos){
     if(onHandle(rotHandle(selText),pos)) c='grab'; else if(onHandle(delHandle(selText),pos,1.3)) c='pointer';
   }
   if(c==='default'&&selShape&&p?.annots.includes(selShape)) c=shapeCursor(selShape,pos)||c;
+  if(c==='default'){ const l=liveMulti(); if(l){ const B=multiBox(l), k=multiCorner(B,pos,false);
+    c=onHandle(multiDel(B),pos,1.3)?'pointer':k?(k[0]===k[1]?'nwse-resize':'nesw-resize'):inRect(B,pos)?'move':c; } }
   if(c==='default'&&p&&hitObj(p,pos)) c='move';
   if(c==='default'&&p&&lastMods.ctrl&&linkAt(p,pos)) c='pointer';
   if(c==='default'&&p){ const L=pageTextSync(p); if(L&&unitAt(L,pos)>=0) c='text'; }
@@ -2702,6 +2718,136 @@ function nudgeSel(code, n){
   const d={ArrowLeft:[-1,0],ArrowRight:[1,0],ArrowUp:[0,-1],ArrowDown:[0,1]}[code];
   moveFrom(a,geomOf(a),d[0]*n,d[1]*n); redrawOverlay();
   clearTimeout(nudgeSel.t); nudgeSel.t=setTimeout(()=>refreshThumbCanvas(current),300);
+}
+/* ---------------- several objects at once: Shift+click to add, groups move and scale as one ----------------
+   a.g = group id: objects with the same id on a page are picked, moved, scaled, recoloured and deleted
+   together (Ctrl+G groups the selection, Ctrl+Shift+G takes a group apart). selMulti holds 2+ objects of
+   the current page that are selected together, grouped or not.                                        */
+let selMulti=null;
+const newGid=()=>'g'+Date.now().toString(36)+Math.random().toString(36).slice(2,7);
+function groupOf(p,a){ if(!a.g) return [a]; const l=p.annots.filter(x=>x.g===a.g); return l.length?l:[a]; }
+function liveMulti(){
+  const p=pages[current]; if(!selMulti||!p) return null;
+  const l=selMulti.filter(a=>p.annots.includes(a));
+  if(l.length<2){ selMulti=null; return null; }
+  if(l.length!==selMulti.length) selMulti=l;
+  return l;
+}
+function isGrouped(l){ const p=pages[current]; return !!(l&&l.length>1&&l[0].g&&l.every(a=>a.g===l[0].g)&&p.annots.filter(x=>x.g===l[0].g).length===l.length); }
+/* select exactly these objects: one = the usual single selection, two or more = selMulti */
+function selectSet(list){
+  selText=selImg=selShape=null; selMulti=null;
+  if(list.length===1){ const a=list[0]; if(a.type==='text') selText=a; else if(a.type==='img') selImg=a; else if(a.type==='shape') selShape=a; }
+  else if(list.length>1) selMulti=list;
+  updateTextUI(); updateSizeUI();
+}
+function annBounds(a){                               // [x0,y0,x1,y1] in page units, as drawn
+  const bb=bbNew();
+  if(a.type==='text'){ const b=textBox(a); for(const [u,v] of [[0,0],[1,0],[1,1],[0,1]]){ const q=toWorld(a,{x:b.x+u*b.w,y:b.y+v*b.h}); bbAdd(bb,[q.x,q.y]); } }
+  else if(a.type==='img') unitBox(imgMatrix(a),bb);
+  else if(a.type==='shape'){ const b=shapeBounds(a), m=(a.width||0)/2; bbAdd(bb,[b.x-m,b.y-m]); bbAdd(bb,[b.x+b.w+m,b.y+b.h+m]); }
+  else if(a.pts){ const m=(a.width||0)/2; for(const q of a.pts){ bbAdd(bb,[q.x-m,q.y-m]); bbAdd(bb,[q.x+m,q.y+m]); } }
+  else if(a.quads) for(const q of a.quads) for(let i=0;i<8;i+=2) bbAdd(bb,[q[i],q[i+1]]);
+  return bb;
+}
+function multiBox(l){ const bb=bbNew(); for(const a of l){ const b=annBounds(a); bbAdd(bb,[b[0],b[1]]); bbAdd(bb,[b[2],b[3]]); }
+  const m=4/zoom; return {x:bb[0]-m, y:bb[1]-m, w:bb[2]-bb[0]+2*m, h:bb[3]-bb[1]+2*m}; }
+const multiDel=B=>({x:B.x+B.w+14/zoom, y:B.y-14/zoom, r:10/zoom});
+function multiCorner(B,pos,touch){
+  const r=(touch?14:7)/zoom;
+  for(const [u,v] of Object.values(CORNERS)){ if(Math.hypot(pos.x-(B.x+u*B.w),pos.y-(B.y+v*B.h))<=r) return [u,v]; }
+  return null;
+}
+const inRect=(B,pos)=>pos.x>=B.x&&pos.x<=B.x+B.w&&pos.y>=B.y&&pos.y<=B.y+B.h;
+function drawMultiSelection(ctx){
+  const l=liveMulti(); if(!l) return;
+  const B=multiBox(l), k=1/zoom, blue='#2563EB', grouped=isGrouped(l);
+  ctx.save(); ctx.strokeStyle=blue; ctx.lineWidth=k;
+  if(!grouped){ ctx.setLineDash([2*k,3*k]); for(const a of l){ const b=annBounds(a); ctx.strokeRect(b[0],b[1],b[2]-b[0],b[3]-b[1]); } }
+  ctx.lineWidth=1.5*k; ctx.setLineDash([5*k,4*k]); ctx.strokeRect(B.x,B.y,B.w,B.h); ctx.setLineDash([]);
+  ctx.fillStyle='#fff';
+  for(const [u,v] of Object.values(CORNERS)){ const x=B.x+u*B.w, y=B.y+v*B.h; ctx.fillRect(x-4*k,y-4*k,8*k,8*k); ctx.strokeRect(x-4*k,y-4*k,8*k,8*k); }
+  const tag=grouped?`กลุ่ม · ${l.length} ชิ้น`:`เลือก ${l.length} ชิ้น`;
+  ctx.font=`600 ${11*k}px system-ui,sans-serif`; const tw=ctx.measureText(tag).width+10*k;
+  ctx.fillStyle=blue; ctx.beginPath(); ctx.roundRect?ctx.roundRect(B.x,B.y-19*k,tw,16*k,4*k):ctx.rect(B.x,B.y-19*k,tw,16*k); ctx.fill();
+  ctx.fillStyle='#fff'; ctx.textBaseline='middle'; ctx.fillText(tag,B.x+5*k,B.y-11*k);
+  drawDelX(ctx,multiDel(B));
+  ctx.restore();
+}
+/* select tool on the selection: ✕, corners (scale everything together), inside the box (move together) */
+function multiDown(e,p,pos,touch){
+  const l=liveMulti(); if(!l||e.shiftKey) return null;
+  const B=multiBox(l);
+  if(onHandle(multiDel(B),pos,1.3)){ deleteMulti(); return false; }
+  const c=multiCorner(B,pos,touch);
+  if(c){
+    const [u,v]=c, A={x:B.x+(1-u)*B.w, y:B.y+(1-v)*B.h}, C0={x:B.x+u*B.w, y:B.y+v*B.h};
+    drawing={type:'gscale', list:l, A, C0, o0:l.map(a=>JSON.parse(JSON.stringify(a))), px:pos.x, py:pos.y, moved:false};
+    drawPid=e.pointerId; return true;
+  }
+  const hit=hitObj(p,pos);
+  if(hit&&!l.includes(hit)) return null;             // something else under the pointer: that one gets picked
+  if(inRect(B,pos)||hit){
+    const grouped=isGrouped(l);
+    drawing={type:'move', list:l, geos:l.map(geomOf), sx:pos.x, sy:pos.y, moved:false, sid:e.pointerId,
+             tapEdit:grouped&&hit&&hit.type==='text'&&l.includes(hit)?hit:null,      // tap on text in a selected group = edit it
+             tapOne:!grouped&&hit&&l.includes(hit)?hit:null};                         // tap on one of a loose selection = just that one
+    drawPid=e.pointerId; return true;
+  }
+  return null;
+}
+function scaleAnnot(a,o,A,s){
+  const S=q=>({x:A.x+(q.x-A.x)*s, y:A.y+(q.y-A.y)*s});
+  if(o.pts) a.pts=o.pts.map(S);
+  if(o.quads) a.quads=o.quads.map(q=>q.map((v,i)=>i%2?A.y+(v-A.y)*s:A.x+(v-A.x)*s));
+  if(o.x!=null){ const n=S(o); a.x=n.x; a.y=n.y; }
+  if(o.w!=null){ a.w=o.w*s; a.h=o.h*s; }
+  if(o.type==='text') a.size=Math.round(o.size*s*10)/10;
+  if(o.width!=null&&o.type!=='hl') a.width=Math.max(.3,Math.round(o.width*s*100)/100);
+}
+function groupScaleMove(m,pos){
+  const p=pages[current];
+  if(!m.moved){ if(Math.hypot(pos.x-m.px,pos.y-m.py)*zoom<3) return; pushUndo(p); m.moved=true; }
+  const D={x:m.C0.x-m.A.x, y:m.C0.y-m.A.y}, L2=D.x*D.x+D.y*D.y||1;
+  const s=Math.max(16/zoom/Math.sqrt(L2), ((pos.x-m.A.x)*D.x+(pos.y-m.A.y)*D.y)/L2);   // follow the corner along the diagonal
+  m.list.forEach((a,i)=>scaleAnnot(a,m.o0[i],m.A,s));
+  redrawOverlay();
+}
+function deleteMulti(){
+  const p=pages[current], l=liveMulti(); if(!l) return;
+  pushUndo(p); p.annots=p.annots.filter(x=>!l.includes(x)); selMulti=null;
+  redrawOverlay(); refreshThumbCanvas(current);
+}
+function selectedList(){ const p=pages[current]; return liveMulti()||[selText,selImg,selShape].filter(a=>a&&p?.annots.includes(a)); }
+function groupSel(){
+  const p=pages[current], l=liveMulti(); if(!l||isGrouped(l)) return false;
+  pushUndo(p); const g=newGid(); l.forEach(a=>a.g=g);
+  redrawOverlay(); refreshThumbCanvas(current); toast(`รวมเป็นกลุ่มแล้ว (${l.length} ชิ้น) — แยกกลุ่ม: Ctrl+Shift+G`); return true;
+}
+function ungroupSel(){
+  const p=pages[current], l=selectedList(); if(!l.some(a=>a.g)) return false;
+  pushUndo(p);
+  const ids=new Set(l.map(a=>a.g).filter(Boolean)), all=p.annots.filter(a=>a.g&&ids.has(a.g));
+  all.forEach(a=>delete a.g);
+  selectSet(all.length>1?all:l); redrawOverlay(); refreshThumbCanvas(current);
+  toast('แยกกลุ่มแล้ว — คลิกทีละชิ้นเพื่อขยับ · Shift+คลิกเลือกหลายชิ้น แล้ว Ctrl+G รวมกลับ'); return true;
+}
+function nudgeMulti(code,n){
+  const p=pages[current], l=liveMulti(); if(!l) return;
+  if(performance.now()-nudgeT>800) pushUndo(p);
+  nudgeT=performance.now();
+  const d={ArrowLeft:[-1,0],ArrowRight:[1,0],ArrowUp:[0,-1],ArrowDown:[0,1]}[code];
+  l.forEach(a=>moveFrom(a,geomOf(a),d[0]*n,d[1]*n)); redrawOverlay();
+  clearTimeout(nudgeSel.t); nudgeSel.t=setTimeout(()=>refreshThumbCanvas(current),300);
+}
+function applyMultiStyle(ch){
+  const p=pages[current], l=liveMulti(); if(!l) return false;
+  const now=performance.now(), k=Object.keys(ch).join();
+  if(styleUndo.a!==l[0]||styleUndo.k!==k||now-styleUndo.t>900) pushUndo(p);
+  styleUndo={a:l[0],k,t:now,h:styleUndo.h};
+  for(const a of l) if(a.type!=='img'&&'color' in ch) a.color=ch.color;
+  redrawOverlay(); clearTimeout(styleUndo.h); styleUndo.h=setTimeout(()=>refreshThumbCanvas(current),300);
+  return true;
 }
 /* where on the current page the person is looking (page units) */
 function visibleCenter(){
@@ -3369,6 +3515,8 @@ function cancelStroke(){               // a second finger landed: the stroke was
   if(!drawing) return;
   const p=pages[current];
   if(drawing.type==='erase'){ if(drawing.hit) p.annots=JSON.parse(drawing.snapshot); }
+  else if(drawing.type==='gscale'){ drawing.list.forEach((a,i)=>Object.assign(a,drawing.o0[i])); if(drawing.moved){ p.undo.pop(); undoLog.pop(); } }
+  else if(drawing.type==='move'&&drawing.list){ drawing.list.forEach((a,i)=>moveFrom(a,drawing.geos[i],0,0)); if(drawing.moved){ p.undo.pop(); undoLog.pop(); } }
   else if(drawing.type==='move'){ const a=drawing.a; if(drawing.geo) moveFrom(a,drawing.geo,0,0); else { a.x=drawing.ox; a.y=drawing.oy; } if(drawing.moved){ p.undo.pop(); undoLog.pop(); } }
   else if(drawing.type==='sresize'){ Object.assign(drawing.a,drawing.o0); if(drawing.moved){ p.undo.pop(); undoLog.pop(); } }
   else if(drawing.type==='vertex'){ drawing.a.pts=drawing.o0; if(drawing.moved){ p.undo.pop(); undoLog.pop(); } }
@@ -3394,9 +3542,12 @@ function endStroke(){
   if(drawing.type==='textsel'){ drawing=null; drawPid=null; if(textSel&&textSel.a===textSel.b) textSel=null; redrawOverlay(); return; }
   if(drawing.type==='place'){ drawing=null; drawPid=null; return; }
   if(drawing.type==='crossbox'){ const m=drawing; drawing=null; drawPid=null; finishCrossBox(m); return; }
+  if(drawing.type==='gscale'){ const m=drawing; drawing=null; drawPid=null; if(m.moved) refreshThumbCanvas(current); redrawOverlay(); return; }
   if(drawing.type==='move'){
     const m=drawing; drawing=null; drawPid=null;
     if(m.moved) refreshThumbCanvas(current);
+    else if(m.tapEdit){ selMulti=null; openTextInput({x:m.tapEdit.x,y:m.tapEdit.y}, m.tapEdit); }
+    else if(m.tapOne){ selectSet([m.tapOne]); redrawOverlay(); }
     else if(m.wasSel) openTextInput({x:m.a.x,y:m.a.y}, m.a);    // tap on selected text = edit it
     return;
   }
@@ -3514,6 +3665,7 @@ viewerEl.addEventListener('pointermove',e=>{
     }
     if(drawing.type==='resize'){ resizeMove(drawing,pos,e.shiftKey); return; }
     if(drawing.type==='sresize'){ shapeResizeMove(drawing,pos,e.shiftKey); return; }
+    if(drawing.type==='gscale'){ groupScaleMove(drawing,pos); return; }
     if(drawing.type==='vertex'){ vertexMove(drawing,pos,e.shiftKey); return; }
     if(drawing.type==='newshape'){ newShapeMove(drawing,pos,e.shiftKey); return; }
     if(drawing.type==='place') return;
@@ -3523,7 +3675,8 @@ viewerEl.addEventListener('pointermove',e=>{
     if(drawing.type==='move'){
       const m=drawing, dx=pos.x-m.sx, dy=pos.y-m.sy;
       if(!m.moved){ if(Math.hypot(dx,dy)*zoom<4) return; pushUndo(p); m.moved=true; }
-      if(m.geo) moveFrom(m.a,m.geo,dx,dy); else { m.a.x=m.ox+dx; m.a.y=m.oy+dy; } redrawOverlay(); return;
+      if(m.list) m.list.forEach((a,i)=>moveFrom(a,m.geos[i],dx,dy)); else if(m.geo) moveFrom(m.a,m.geo,dx,dy); else { m.a.x=m.ox+dx; m.a.y=m.oy+dy; }
+      redrawOverlay(); return;
     }
     const last=drawing.pts[drawing.pts.length-1];
     if(Math.hypot(pos.x-last.x,pos.y-last.y)>.6/Math.max(zoom,.5)){ drawing.pts.push(pos); redrawOverlay(); }
@@ -3593,8 +3746,9 @@ function eraseAt(p,pos){
     return true;
   });
   if(keep.length!==p.annots.length){
+    const gone=new Set(p.annots.filter(a=>a.g&&!keep.includes(a)).map(a=>a.g));     // a group goes as one
     if(drawing&&drawing.type==='erase') drawing.hit=true;
-    p.annots=keep; redrawOverlay();
+    p.annots=gone.size?keep.filter(a=>!a.g||!gone.has(a.g)):keep; redrawOverlay();
   }
 }
 
@@ -3906,6 +4060,7 @@ function setTool(t){
   if(t!=='pan'&&t!=='select') lastDrawTool=t;
   if(t!=='text'&&t!=='select'&&selText){ selText=null; redrawOverlay(); }
   if(t!=='select'&&selImg){ selImg=null; redrawOverlay(); }
+  if(t!=='select'&&selMulti){ selMulti=null; redrawOverlay(); }
   if(t!=='select'&&t!=='shape'&&selShape){ selShape=null; redrawOverlay(); }
   toolBtns.forEach(x=>x.classList.toggle('on',x.dataset.tool===t));
   ovCv.style.cursor = t==='pan' ? '' : t==='select' ? 'default' : (t==='text'?'text':'crosshair');
@@ -3931,7 +4086,7 @@ function renderSwatches(){
 function setColor(c,remember){
   color=c;
   if(remember && !recent.some(x=>x.toLowerCase()===c.toLowerCase())){ recent.unshift(c); recent=recent.slice(0,5); }
-  applyTextStyle({color:c}); applyShapeStyle({color:c});
+  applyTextStyle({color:c}); applyShapeStyle({color:c}); applyMultiStyle({color:c});
   renderSwatches(); saveSettings();
 }
 PRESETS.forEach(c=>{
@@ -3964,7 +4119,7 @@ function pickColor(start,at,cb){
 $('btnColorMore').onclick=()=>{ closePalette(); pickColor(color,$('btnPalette'),null); };
 colorIn.addEventListener('input',()=>{
   if(colorCb) return colorCb(colorIn.value);
-  color=colorIn.value; renderSwatches(); applyTextStyle({color}); applyShapeStyle({color}); });
+  color=colorIn.value; renderSwatches(); applyTextStyle({color}); applyShapeStyle({color}); applyMultiStyle({color}); });
 colorIn.addEventListener('change',()=>{ if(colorCb){ const f=colorCb; colorCb=null; return f(colorIn.value); } setColor(colorIn.value,true); });
 /* fill of shapes and background of text: their own colour, apart from the line / letter colour */
 const FILL_COLORS=[['ขาว','#FFFFFF'],['ดำ','#000000'],['แดง','#FF0000'],['เหลือง','#FFE600'],['เขียว','#00A651'],['ฟ้า','#00B7EB'],['น้ำเงิน','#0047FF'],['เทาอ่อน','#D1D5DB']];
@@ -4114,7 +4269,8 @@ document.addEventListener('keydown',e=>{
   if(e.key==='?'&&!mod){ e.preventDefault(); showKeys(); return; }
   if(mod&&e.code==='KeyZ'&&!e.shiftKey){ e.preventDefault(); undo(); return; }
   if(mod&&(e.code==='KeyY'||(e.code==='KeyZ'&&e.shiftKey))){ e.preventDefault(); redo(); return; }
-  if(mod&&e.code==='KeyG'){ e.preventDefault(); editPage(); return; }
+  if(mod&&e.code==='KeyG'&&e.shiftKey){ e.preventDefault(); if(!ungroupSel()) toast('ยังไม่ได้เลือกกลุ่ม'); return; }
+  if(mod&&e.code==='KeyG'){ e.preventDefault(); if(!groupSel()) editPage(); return; }       // a loose selection: group it, else go to page
   if(mod&&e.code==='KeyC'&&pages.length&&textSel&&textSel.a!==textSel.b){ e.preventDefault(); copySelectedText(); return; }
   if(mod&&e.code==='KeyC'&&pages.length&&!String(getSelection())){ e.preventDefault(); snapshot('page'); return; }
   if(mod&&e.code==='KeyA'&&pages.length){ e.preventDefault(); selectAllText(); return; }
@@ -4136,8 +4292,10 @@ document.addEventListener('keydown',e=>{
   else if(pages.length&&e.code==='Home'){ e.preventDefault(); goToPage(0); }
   else if(pages.length&&e.code==='End'){ e.preventDefault(); goToPage(pages.length-1); }
   else if(e.code==='Escape'){ closeMenu(); closePalette(); closeSnap();
-    if(selText||selImg||textSel||selShape){ selText=null; selImg=null; textSel=null; selShape=null; redrawOverlay(); updateTextUI(); }
+    if(selText||selImg||textSel||selShape||selMulti){ selText=null; selImg=null; textSel=null; selShape=null; selMulti=null; redrawOverlay(); updateTextUI(); }
     else if(!$('findBar').hidden) closeFind(); }
+  else if((e.code==='Delete'||e.code==='Backspace')&&tool==='select'&&liveMulti()){ e.preventDefault(); deleteMulti(); }
+  else if(e.code.startsWith('Arrow')&&tool==='select'&&liveMulti()){ e.preventDefault(); nudgeMulti(e.code, e.shiftKey?10:1); }
   else if((e.code==='Delete'||e.code==='Backspace')&&selImg&&tool==='select'){ e.preventDefault(); deleteSelImg(); }
   else if((e.code==='Delete'||e.code==='Backspace')&&selText&&tool==='select'){ e.preventDefault(); deleteSelText(); }
   else if((e.code==='BracketLeft'||e.code==='BracketRight')&&selImg&&tool==='select'){ e.preventDefault(); turnImg((e.code==='BracketLeft'?-1:1)*(e.shiftKey?1:15)); }
@@ -4853,8 +5011,14 @@ async function assemble(list,srcs,opt={}){
     }
     outPages.push(pg); W.R=R;
     if(opt.flatten) await flattenMarks(W,pg,p,A);
-    else for(const a of [...p.annots.filter(a=>!isMarker(a)),...p.annots.filter(isMarker)]){     // markers on top, as on screen
-      try{ await writeMark(W,pg,A,a); }catch(err){ console.error('markup',a.type,err); } }
+    else{
+      const first=new Map();                          // a group = one primary + the others pointing at it (/IRT, /RT /Group)
+      for(const a of [...p.annots.filter(a=>!isMarker(a)),...p.annots.filter(isMarker)]){     // markers on top, as on screen
+        try{
+          const ref=await writeMark(W,pg,A,a);
+          if(ref&&a.g){ const f=first.get(a.g); if(!f) first.set(a.g,ref); else { const dct=ctx.lookup(ref); dct.set(PN('IRT'),f); dct.set(PN('RT'),PN('Group')); } }
+        }catch(err){ console.error('markup',a.type,err); } }
+    }
   }
   finishDoc(W,srcs,outPages);
   return out.save({updateFieldAppearances:false});
@@ -5145,7 +5309,8 @@ const KEYS=[
           ['ไฮไลต์ ขีดเส้นใต้ ขีดฆ่า','เลือกตัวหนังสือ แล้วกดแถบที่ขึ้นมา'],['ช่องฟอร์มถัดไป / ก่อนหน้า','Tab|Shift+Tab'],['ตามลิงก์ในหน้า (เครื่องมือเลือก)','Ctrl+คลิก']]],
   ['รูปและข้อความที่เลือก',[['ลบ','Delete'],['ย้ายทีละนิด','← ↑ → ↓'],['ย้ายทีละมาก','Shift+ลูกศร'],['หมุน 15°','[ ]'],['หมุน 1°','Shift+[ ]'],['หมุน 90°','Ctrl+[ ]'],
           ['ย่อขยายไม่ล็อกสัดส่วน','Shift+ลากมุม'],['หมุนอิสระ','Shift+ลากจุดหมุน'],['ตั้งตรง 0°','ดับเบิลคลิกจุดหมุน'],['แก้ไขข้อความ','แตะข้อความที่เลือกอยู่'],['เลือกทั้งคำ / ทั้งบรรทัด','ดับเบิลคลิก|คลิก 3 ครั้ง'],['แท็บเล็ต: เลือกตัวหนังสือ','แตะค้าง แล้วลาก']]],
-  ['หน้า',[['ไปหน้า…','Ctrl+G'],['หน้าถัดไป / ก่อนหน้า','PgDn|PgUp'],['หน้าแรก / หน้าสุดท้าย','Home|End']]],
+  ['หลายชิ้น · กลุ่ม',[['เลือกเพิ่ม / เอาออกจากที่เลือก','Shift+คลิก'],['รวมเป็นกลุ่ม','Ctrl+G'],['แยกกลุ่ม','Ctrl+Shift+G'],['แก้ข้อความในกลุ่ม','คลิกกลุ่ม แล้วคลิกข้อความอีกที']]],
+  ['หน้า',[['ไปหน้า… (เมื่อไม่ได้เลือกหลายชิ้น)','Ctrl+G'],['หน้าถัดไป / ก่อนหน้า','PgDn|PgUp'],['หน้าแรก / หน้าสุดท้าย','Home|End']]],
   ['มุมมอง',[['พอดีทั้งหน้า','Ctrl+0'],['ขนาดจริง 100%','Ctrl+1'],['พอดีความกว้าง','Ctrl+2'],['ซูมเข้า / ออก','Ctrl++|Ctrl+−'],['ซูมตรงจุด','Ctrl+ล้อเมาส์'],['พิมพ์ % ซูม','คลิกตัวเลข %'],['คีย์ลัดทั้งหมด','?|F1']]],
 ];
 function showKeys(){
@@ -5635,21 +5800,37 @@ let crossOpts={purpose:'', date:true, certify:true, name:'', sig:'', color:'#1D4
 try{ Object.assign(crossOpts, JSON.parse(localStorage.getItem('wy-cross')||'{}')); }catch(e){}
 const CROSS_COLORS=[['น้ำเงิน','#1D4ED8'],['ดำ','#111827'],['แดง','#DC2626']];
 const thaiDateLong=()=>new Date().toLocaleDateString('th-TH',{day:'numeric',month:'long',year:'numeric'});
-function crossPurpose(s){
-  s=String(s||'').trim(); if(!s) return '';
-  if(!/^ใช้/.test(s)) s='ใช้สำหรับ '+s;
-  if(!/เท่านั้น$/.test(s)) s+=' เท่านั้น';
-  return s;
+function crossPurpose(s){                           // -> 1 or 2 lines: "ใช้สำหรับ …" … "… เท่านั้น"
+  const ls=String(s||'').split(/\r?\n/).map(x=>x.trim()).filter(Boolean).slice(0,2);
+  if(!ls.length) return [];
+  if(!/^ใช้/.test(ls[0])) ls[0]='ใช้สำหรับ '+ls[0];
+  if(!/เท่านั้น$/.test(ls[ls.length-1])) ls[ls.length-1]+=' เท่านั้น';
+  return ls;
+}
+function splitBalanced(t,F){                         // two lines of about equal width, broken between words
+  mctx.font=fontCss(F,100);
+  const segs=segW?[...segW.segment(t)].map(x=>x.segment):t.split(/(\s+)/);
+  let best=null, at='';
+  for(let i=1;i<segs.length;i++){
+    at+=segs[i-1]; const a=at.trim(), b=segs.slice(i).join('').trim(); if(!a||!b) continue;
+    const w=Math.max(mctx.measureText(a).width,mctx.measureText(b).width);
+    if(!best||w<best.w) best={w,l:[a,b]};
+  }
+  return best?best.l:[t];
 }
 /* the objects for a box R on a page of size d (page units) */
 function crossMarks(R,o,d,sigImg){
   const out=[], col=o.color, F={font:'sys', bold:true};
   const L=Math.hypot(R.w,R.h)||1, th=Math.atan2(-R.h,R.w), u={x:Math.cos(th),y:Math.sin(th)}, n={x:-u.y,y:u.x};
   const C={x:R.x+R.w/2, y:R.y+R.h/2};
-  const lines=[crossPurpose(o.purpose), o.date?`วันที่ ${thaiDateLong()}`:''].filter(Boolean);
-  mctx.font=fontCss(F,100); const w1=Math.max(1,...lines.map(t=>mctx.measureText(t).width/100));
-  const N=Math.max(1,lines.length), band=R.w*R.h/L;                       // room from the diagonal to the corners
-  const fs=Math.max(6,Math.min(36, L*.8/w1, band*.42/(N*1.3+.7)));
+  const band=R.w*R.h/L, dateL=o.date?[`วันที่ ${thaiDateLong()}`]:[];       // band: room from the diagonal to the corners
+  const fit=ls=>{ mctx.font=fontCss(F,100); const w1=Math.max(1,...ls.map(t=>mctx.measureText(t).width/100));
+    return Math.min(36, L*.8/w1, band*.42/(Math.max(1,ls.length)*1.3+.7)); };
+  let pur=crossPurpose(o.purpose);
+  if(pur.length===1){ const two=splitBalanced(pur[0],F);            // long text: two lines if that makes it clearly bigger
+    if(two.length===2&&fit([...two,...dateL])>=fit([...pur,...dateL])*1.15) pur=two; }
+  const lines=[...pur,...dateL], N=Math.max(1,lines.length);
+  const fs=Math.max(6,fit(lines));
   const gap=lines.length?fs*(N*1.3+.7):Math.max(8,Math.min(24,band*.2)), lw=Math.max(1,Math.min(3,fs*.09));
   for(const sgn of [-1,1]){
     const off=sgn*gap/2, a={x:C.x-u.x*L*.47+n.x*off, y:C.y-u.y*L*.47+n.y*off}, b={x:C.x+u.x*L*.47+n.x*off, y:C.y+u.y*L*.47+n.y*off};
@@ -5688,17 +5869,21 @@ function drawCrossPreview(ctx,m){
 }
 function applyCross(p,R,o,sig){
   pushUndo(p);
-  p.annots.push(...crossMarks(R,o,dispSize(p),sig));
-  selText=selImg=selShape=null;
+  const list=crossMarks(R,o,dispSize(p),sig), g=newGid();
+  list.forEach(a=>a.g=g);                            // one group: moves and scales as a whole
+  p.annots.push(...list);
+  selText=selImg=selShape=selMulti=null;
   const k=pages.indexOf(p); if(k===current) redrawOverlay(); refreshThumbCanvas(k);
+  return list;
 }
 function finishCrossBox(m){
   const arm=crossArm; crossArm=null; setTool(tool);
   if(!arm) return;
   const p=pages[current], d=dispSize(p);
   const R=m.w*zoom>12&&m.h*zoom>12?{x:m.x,y:m.y,w:m.w,h:m.h}:{x:d.w*.06,y:d.h*.06,w:d.w*.88,h:d.h*.88};
-  applyCross(p,R,arm.o,arm.sig);
-  toast('ขีดคร่อมแล้ว — ลากปรับได้ · ก่อนส่งให้ใคร ใช้ "บันทึกแบบปลอดภัย"');
+  const list=applyCross(p,R,arm.o,arm.sig);
+  setTool('select'); selectSet(list); redrawOverlay();
+  toast('ขีดคร่อมแล้ว — ลากย้าย / ลากมุมย่อขยายได้ทั้งชุด · คลิกขวา = แยกกลุ่ม');
 }
 async function crossDialog(){
   if(!pages.length) return;
@@ -5707,7 +5892,7 @@ async function crossDialog(){
   const r=await openDialog(`<div class="box wide" role="dialog" aria-label="ขีดคร่อมสำเนา"><b>ขีดคร่อมสำเนา</b>
       <span class="note">สำหรับสำเนาบัตรประชาชน ทะเบียนบ้าน ฯลฯ — เส้นและข้อความพาดผ่านตัวบัตร ให้เอาไปใช้เรื่องอื่นไม่ได้</span>
       <canvas class="crossPv" width="720" height="300"></canvas>
-      <div class="fRow"><label>ใช้สำหรับ</label><input type="text" data-k="purpose" maxlength="80" spellcheck="false" placeholder="เช่น สมัครฝึกงาน บริษัท เอบีซี จำกัด"></div>
+      <div class="fRow"><label>ใช้สำหรับ <span style="font-weight:400">— ยาวเกินจะขึ้น 2 บรรทัดให้เอง หรือกด Enter ขึ้นบรรทัดใหม่</span></label><textarea data-k="purpose" rows="2" maxlength="160" spellcheck="false" style="resize:none;border:1px solid var(--line);border-radius:var(--r);padding:6px 8px;font:inherit;line-height:1.4;background:var(--panel);color:var(--ink)" placeholder="เช่น สมัครฝึกงาน บริษัท เอบีซี จำกัด"></textarea></div>
       <label class="fInline"><input type="checkbox" data-k="date"> ใส่วันที่ (${thaiDateLong()})</label>
       <label class="fInline"><input type="checkbox" data-k="certify"> เขียน "สำเนาถูกต้อง" และลงชื่อ</label>
       <div class="fInline" data-k="certRow">
@@ -5744,6 +5929,7 @@ async function crossDialog(){
       const go=mode=>{ pv().then(()=>{ crossOpts={...o}; try{ localStorage.setItem('wy-cross',JSON.stringify(crossOpts)); }catch(e){} done({mode,o:{...o},sig}); }); };
       d.querySelector('[data-act=ok]').onclick=()=>go('box');
       d.querySelector('[data-act=page]').onclick=()=>go('page');
+      $q('purpose').addEventListener('keydown',e=>{ if(e.key==='Enter'&&$q('purpose').value.includes('\n')) e.preventDefault(); });   // two lines at most
       $q('purpose').focus();
     });
   if(!r) return;
@@ -5837,6 +6023,19 @@ viewerEl.addEventListener('contextmenu',e=>{
   const hitS=k>=0&&!hit&&!hitI?[...pages[k].annots].reverse().find(a=>a.type==='shape'&&hitShape(a,pos())):null;
   const hitM=k>=0&&!hit&&!hitI&&!hitS?hitMarkAt(pages[k],pos()):null;
   const changed=()=>{ if(k===current) redrawOverlay(); refreshThumbCanvas(k); };
+  { const piece=hit||hitI||hitS, grp=piece?groupOf(pages[k],piece):[], ml=k===current?liveMulti():null;
+    if(grp.length>1) items.push(
+      {head:`กลุ่ม · ${grp.length} ชิ้น`},
+      {label:'เลือกทั้งกลุ่ม', sub:'ลากย้าย / ลากมุมย่อขยายทั้งชุด', action:async()=>{ await go(); setTool('select'); selectSet(groupOf(pages[k],piece)); redrawOverlay(); }},
+      {label:'แยกกลุ่ม', key:'Ctrl+Shift+G', action:async()=>{ await go(); setTool('select'); selectSet(groupOf(pages[k],piece)); ungroupSel(); }},
+      {label:'ลบทั้งกลุ่ม', action:()=>{ const g=piece.g; pushUndo(pages[k]); pages[k].annots=pages[k].annots.filter(x=>x.g!==g); selMulti=null; changed(); }},
+      {sep:true});
+    else if(ml&&!isGrouped(ml)&&(ml.includes(piece)||inRect(multiBox(ml),pos()))) items.push(
+      {head:`เลือกไว้ ${ml.length} ชิ้น`},
+      {label:'รวมเป็นกลุ่ม', key:'Ctrl+G', action:groupSel},
+      {label:'ลบที่เลือก', key:'Del', action:deleteMulti},
+      {sep:true});
+  }
   if(selTxt) items.push(
     {head:'ข้อความที่เลือก'},
     {label:'คัดลอกข้อความ', key:'Ctrl+C', action:copySelectedText},
