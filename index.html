@@ -201,7 +201,7 @@ aside{
 .stage{min-height:100%;display:flex;flex-direction:column;align-items:center;align-items:safe center;gap:14px;padding:20px;touch-action:none}
 /* one slot per page; the working canvases (#pageWrap) sit in the current page's slot,
    other slots show a picture that is drawn only while near the screen */
-.slot{position:relative;flex:0 0 auto;background:#fff;border:1px solid var(--line)}
+.slot{position:relative;flex:0 0 auto;background:#fff;box-shadow:0 0 0 1px var(--line)}
 .slot>canvas{position:absolute;inset:0;width:100%;height:100%;display:block}
 .slot>canvas.so{mix-blend-mode:multiply}
 #viewer.single .slot:not(.cur){display:none}
@@ -709,7 +709,9 @@ pdfjsLib.GlobalWorkerOptions.workerSrc =
   'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
 
 /* ---------------- state ---------------- */
-const DPR = Math.min(window.devicePixelRatio || 1, 2);
+/* zoom is kept as screen px per PDF point; the % shown is real paper size like Acrobat / PDF-XChange (96 px per inch) */
+const PT = 96/72;
+const pixRatio = () => window.devicePixelRatio || 1;
 let docs = [];              // เอกสารต้นทางทั้งหมด [{pdf, bytes}]
 let addMode = false;
 let baseName = 'document';
@@ -718,7 +720,7 @@ let current = 0;
 let selected = new Set();   // page objects
 let zoom = 1, fitMode = 'width', rs = 1;   // rs = canvas pixels per PDF point actually rendered
 let renderSeq = 0, renderTask = null;
-const ZMIN = .05, ZMAX = 5;
+const ZMIN = .05*PT, ZMAX = 4*PT;   // 5% – 400% of real size
 
 /* tool settings — remembered between sessions */
 const PRESETS = [
@@ -772,7 +774,7 @@ function saveSettings(){
   try{ localStorage.setItem(SETTINGS_KEY, JSON.stringify({tool,lastDrawTool,color,recent,sizes,textFont,textBold,snapQ,viewMode,backupOn,shapeKind,shapeFill,shapeFillColor,textBg,userName,markColors})); }catch(e){}
 }
 
-const APP_VERSION = '3.3.0-beta.1';
+const APP_VERSION = '3.4.0-beta.1';
 const $ = id => document.getElementById(id);
 const viewerEl=$('viewer'), wrap=$('pageWrap'),
       pdfCv=$('pdfCanvas'), ovCv=$('ovCanvas'), octx=ovCv.getContext('2d'), txtIn=$('txtIn'),
@@ -1947,15 +1949,15 @@ async function renderThumb(p,cv){
   try{
     const page=await docs[p.doc].pdf.getPage(p.srcIndex+1);
     const vp1=page.getViewport({scale:1, rotation:totalRot(p)});
-    const scale=150/vp1.width;
+    const W=Math.round((cv.clientWidth||134)*pixRatio()), H=Math.max(1,Math.round(W*vp1.height/vp1.width)), scale=W*2/vp1.width;
     const vp=page.getViewport({scale, rotation:totalRot(p)});
-    off.width=vp.width; off.height=vp.height;
+    off.width=W*2; off.height=H*2;
     await page.render({canvasContext:off.getContext('2d'), viewport:vp, ...occOf(p)}).promise;
     await annEntry(p)?.promise;
     const c=off.getContext('2d');
     c.save(); c.scale(scale,scale); c.globalAlpha=.9; drawPageMarks(c,p); c.restore();
     if(seq!==cv._seq) return;
-    cv.width=off.width; cv.height=off.height; cv.getContext('2d').drawImage(off,0,0);
+    cv.width=W; cv.height=H; shrinkInto(cv,off);
   }catch(e){}
   finally{ off.width=off.height=0; }
 }
@@ -1980,6 +1982,52 @@ function movePage(from,to){
   current=pages.indexOf(cur);
   rebuildThumbs(); updatePager();
 }
+
+/* ---------------- sharp pictures ----------------
+   A page is drawn to exactly the screen pixels its box covers (no stretching by the browser), and
+   finer than that first, then shrunk: Windows draws canvas text coarsely, the shrink smooths it. */
+let curSS=1;                                       // how much finer than the screen the current page was drawn
+function pxBox(d, z=zoom){                         // box size in whole screen pixels
+  const r=pixRatio(), W=Math.max(1,Math.round(d.w*z*r)), H=Math.max(1,Math.round(d.h*z*r));
+  return {W,H,cw:W/r,ch:H/r};
+}
+function renderPlan(d, maxSide, maxArea, fineArea, exact){
+  let {W,H}=exact||pxBox(d);
+  const k=Math.min(1, maxSide/Math.max(W,H), Math.sqrt(maxArea/(W*H)));
+  if(k<1){ W=Math.max(1,Math.floor(W*k)); H=Math.max(1,Math.floor(H*k)); }
+  // twice as fine on ordinary screens, less on dense ones (their pixels are already small), within memory
+  let ss=Math.min(2, 2/pixRatio(), Math.sqrt(fineArea/(W*H)), 16000/Math.max(W,H));
+  if(ss<1.15) ss=1;
+  return {W,H,ss};
+}
+function shrinkInto(dst, src){
+  const c=dst.getContext('2d'); c.save(); c.setTransform(1,0,0,1,0,0);
+  c.imageSmoothingEnabled=true; c.imageSmoothingQuality='high';
+  c.drawImage(src,0,0,dst.width,dst.height); c.restore();
+}
+/* the browser reports the exact screen pixels of the page box; if it differs from our sum, draw to that */
+let devBox=null;
+function measuredBox(){ return devBox&&devBox.css===pdfCv.style.width+'x'+pdfCv.style.height ? devBox : null; }
+try{
+  new ResizeObserver(es=>{
+    const b=es[0].devicePixelContentBoxSize?.[0]; if(!b) return;
+    devBox={W:b.inlineSize, H:b.blockSize, css:pdfCv.style.width+'x'+pdfCv.style.height};
+    // our picture is up to date for this zoom but a pixel off from what the screen shows: redraw it
+    const want=pages[current]&&pxBox(dispSize(pages[current]));
+    if(want&&pdfCv.width===want.W&&pdfCv.height===want.H&&(b.inlineSize!==want.W||b.blockSize!==want.H)
+       &&Math.abs(b.inlineSize-want.W)<=2&&Math.abs(b.blockSize-want.H)<=2)
+      { clearTimeout(devFixT); devFixT=setTimeout(()=>showPage(current),60); }
+  }).observe(pdfCv,{box:'device-pixel-content-box'});
+}catch(e){}
+var devFixT=0;
+/* moved to a screen with another pixel density (or the browser zoom changed): draw everything again */
+(function watchRatio(){
+  const mq=matchMedia(`(resolution: ${pixRatio()}dppx)`);
+  mq.addEventListener('change',()=>{
+    if(pages.length){ layoutSlots(); setCssSize(dispSize(pages[current])); slots.forEach(sl=>{ if(sl) sl.z=null; }); showPage(current); }
+    watchRatio();
+  },{once:true});
+})();
 
 /* ---------------- main preview ----------------
    Every page has a slot of its real size in #stage. The current page's slot holds #pageWrap
@@ -2014,8 +2062,8 @@ function rebuildSlots(){
 }
 function layoutSlots(){
   slots.forEach((sl,i)=>{
-    const d=dispSize(pages[i]);
-    sl.el.style.width=(d.w*zoom)+'px'; sl.el.style.height=(d.h*zoom)+'px';
+    const b=pxBox(dispSize(pages[i]));
+    sl.el.style.width=b.cw+'px'; sl.el.style.height=b.ch+'px';
     sl.el.classList.toggle('cur',i===current);
   });
 }
@@ -2066,25 +2114,24 @@ async function showPage(i){
 
   const page=await docs[p.doc].pdf.getPage(p.srcIndex+1);
   if(seq!==renderSeq) return;
-  // cap the bitmap so huge drawings at high zoom never exceed what a canvas can hold;
-  // past the cap the bitmap is stretched slightly instead of going blank
-  const maxArea=(navigator.deviceMemory||4)>=8 ? 120e6 : 40e6;
-  const scale=Math.min(zoom*DPR, 16000/Math.max(d.w,d.h), Math.sqrt(maxArea/(d.w*d.h)));
-  const vp=page.getViewport({scale, rotation:totalRot(p)});
+  // huge drawings at high zoom are capped to what a canvas can hold (stretched slightly instead of going blank)
+  const big=(navigator.deviceMemory||4)>=8;
+  const pl=renderPlan(d, 16000, big?120e6:40e6, big?64e6:36e6, measuredBox());
   const z0=zoom;
 
   // render off-screen, then swap in: the old picture stays visible while the new one renders
   if(renderTask){ try{ renderTask.cancel(); }catch(e){} }
   const off=document.createElement('canvas');
-  off.width=Math.floor(vp.width); off.height=Math.floor(vp.height);
+  off.width=Math.round(pl.W*pl.ss); off.height=Math.round(pl.H*pl.ss);
+  const vp=page.getViewport({scale:off.width/d.w, rotation:totalRot(p)});
   renderTask=page.render({canvasContext:off.getContext('2d'), viewport:vp, ...occOf(p)});
   try{ await renderTask.promise; }
   catch(err){ off.width=off.height=0; if(err?.name!=='RenderingCancelledException') console.error(err); return; }
   if(seq!==renderSeq){ off.width=off.height=0; return; }
   renderTask=null;
-  rs=scale; rsZoom=z0;
-  pdfCv.width=off.width; pdfCv.height=off.height;
-  pdfCv.getContext('2d').drawImage(off,0,0);
+  rs=pl.W/d.w; rsZoom=z0; curSS=pl.ss;
+  pdfCv.width=pl.W; pdfCv.height=pl.H;
+  shrinkInto(pdfCv,off);
   off.width=off.height=0;
   ovCv.width=imgCv.width=pdfCv.width; ovCv.height=imgCv.height=pdfCv.height;
   setCssSize(dispSize(pages[current]));            // zoom may have moved while rendering
@@ -2106,22 +2153,41 @@ function goToPage(i){
 }
 function thumbIntoView(i){ thumbList.children[i]?.scrollIntoView({block:'nearest'}); }
 function setCssSize(d){
-  const w=(d.w*zoom)+'px', h=(d.h*zoom)+'px';
+  const b=pxBox(d), w=b.cw+'px', h=b.ch+'px';
   pdfCv.style.width=w; pdfCv.style.height=h;
   ovCv.style.width=w;  ovCv.style.height=h;
   imgCv.style.width=w; imgCv.style.height=h;
 }
+function paintOverlay(oc, ic, k, p){
+  oc.setTransform(1,0,0,1,0,0); oc.clearRect(0,0,oc.canvas.width,oc.canvas.height);
+  oc.setTransform(k,0,0,k,0,0);
+  drawFieldTint(oc,p);
+  drawAnnots(oc,p.annots,'m');
+  ic.setTransform(1,0,0,1,0,0); ic.clearRect(0,0,ic.canvas.width,ic.canvas.height);
+  ic.setTransform(k,0,0,k,0,0); drawFormVals(ic,p); drawAnnots(ic,p.annots,'n');
+  drawFindHits(oc,p); drawTextSel(oc,p);
+  drawSelection(oc); drawPlacing(oc);
+}
+/* markup drawn once at screen resolution right away (cheap while dragging), then again finely
+   once the pointer is still, so it matches the page around it */
+let sharpT=0;
+function sharpenOverlay(){
+  const p=pages[current]; if(!p) return;
+  if(drawing){ sharpT=setTimeout(sharpenOverlay,150); return; }
+  if(curSS<=1||!ovCv.width||!(p.annots.length||docs[p.doc]?.formVals?.size)) return;
+  const W=ovCv.width, H=ovCv.height, hw=Math.round(W*curSS), hh=Math.round(H*curSS);
+  const a=document.createElement('canvas'), b=document.createElement('canvas');
+  a.width=b.width=hw; a.height=b.height=hh;
+  try{
+    paintOverlay(a.getContext('2d'), b.getContext('2d'), rs*hw/W, p);
+    octx.setTransform(1,0,0,1,0,0); octx.clearRect(0,0,W,H); shrinkInto(ovCv,a);
+    ictx.setTransform(1,0,0,1,0,0); ictx.clearRect(0,0,W,H); shrinkInto(imgCv,b);
+  }finally{ a.width=a.height=b.width=b.height=0; octx.setTransform(rs,0,0,rs,0,0); ictx.setTransform(rs,0,0,rs,0,0); }
+}
 function redrawOverlay(){
   const p=pages[current]; if(!p) return;
-  octx.save(); octx.setTransform(1,0,0,1,0,0);
-  octx.clearRect(0,0,ovCv.width,ovCv.height); octx.restore();
-  octx.setTransform(rs,0,0,rs,0,0);
-  drawFieldTint(octx,p);
-  drawAnnots(octx,p.annots,'m');
-  ictx.setTransform(1,0,0,1,0,0); ictx.clearRect(0,0,imgCv.width,imgCv.height);
-  ictx.setTransform(rs,0,0,rs,0,0); drawFormVals(ictx,p); drawAnnots(ictx,p.annots,'n');
-  drawFindHits(octx,p); drawTextSel(octx,p);
-  drawSelection(octx); drawPlacing(octx);
+  paintOverlay(octx, ictx, rs, p);
+  clearTimeout(sharpT); sharpT=setTimeout(sharpenOverlay,140);
   placeSelBar();
 }
 
@@ -2172,23 +2238,25 @@ async function pump(){
 }
 async function renderSlot(i){
   const sl=slots[i], p=pages[i], d=dispSize(p), z0=zoom, v0=p._v||0;
-  const scale=Math.min(z0*DPR, 8000/Math.max(d.w,d.h), Math.sqrt(12e6/(d.w*d.h)));
+  const pl=renderPlan(d, 8000, 12e6, 24e6);
   const off=document.createElement('canvas');
   try{
     const page=await docs[p.doc].pdf.getPage(p.srcIndex+1);
-    const vp=page.getViewport({scale, rotation:totalRot(p)});
-    off.width=Math.floor(vp.width); off.height=Math.floor(vp.height);
+    off.width=Math.round(pl.W*pl.ss); off.height=Math.round(pl.H*pl.ss);
+    const k=off.width/d.w, vp=page.getViewport({scale:k, rotation:totalRot(p)});
     await page.render({canvasContext:off.getContext('2d'), viewport:vp, ...occOf(p)}).promise;
     await annEntry(p)?.promise;
     if(slots[i]!==sl||sl.el.contains(wrap)||!nearSlots.has(i)){ return; }
-    sl.cp.width=off.width; sl.cp.height=off.height; sl.cp.getContext('2d').drawImage(off,0,0);
     await fontsFor([p]);
-    { const c=sl.cp.getContext('2d'); c.save(); c.setTransform(scale,0,0,scale,0,0); drawFormVals(c,p); drawAnnots(c,p.annots,'n'); c.restore(); }
+    { const c=off.getContext('2d'); c.save(); c.setTransform(k,0,0,k,0,0); drawFormVals(c,p); drawAnnots(c,p.annots,'n'); c.restore(); }
+    sl.cp.width=pl.W; sl.cp.height=pl.H; shrinkInto(sl.cp,off);
     if(p.annots.some(isMarker)){
-      sl.co.width=off.width; sl.co.height=off.height;
-      const c=sl.co.getContext('2d'); c.setTransform(scale,0,0,scale,0,0); drawAnnots(c,p.annots,'m');
+      const c=off.getContext('2d'); c.setTransform(1,0,0,1,0,0); c.clearRect(0,0,off.width,off.height);
+      c.setTransform(k,0,0,k,0,0); drawAnnots(c,p.annots,'m');
+      sl.co.width=pl.W; sl.co.height=pl.H; shrinkInto(sl.co,off);
     }else sl.co.width=sl.co.height=0;
-    sl.z=z0; sl.v=v0; sl.rs=scale;
+    if(slots[i]!==sl||sl.el.contains(wrap)){ sl.cp.width=sl.cp.height=sl.co.width=sl.co.height=0; return; }
+    sl.z=z0; sl.v=v0; sl.rs=pl.W/d.w;
   }catch(err){ console.error(err); sl.z=z0; sl.v=v0; }   // don't retry a broken page in a loop
   finally{ off.width=off.height=0; }
 }
@@ -4277,7 +4345,7 @@ document.addEventListener('keydown',e=>{
   if(mod&&(e.code==='Equal'||e.code==='NumpadAdd')){ e.preventDefault(); $('btnZoomIn').click(); return; }
   if(mod&&(e.code==='Minus'||e.code==='NumpadSubtract')){ e.preventDefault(); $('btnZoomOut').click(); return; }
   if(mod&&!e.shiftKey&&(e.code==='Digit0'||e.code==='Numpad0')){ e.preventDefault(); fitTo('page'); return; }
-  if(mod&&!e.shiftKey&&(e.code==='Digit1'||e.code==='Numpad1')){ e.preventDefault(); if(pages.length) zoomTo(1); return; }
+  if(mod&&!e.shiftKey&&(e.code==='Digit1'||e.code==='Numpad1')){ e.preventDefault(); if(pages.length) zoomTo(PT); return; }
   if(mod&&!e.shiftKey&&(e.code==='Digit2'||e.code==='Numpad2')){ e.preventDefault(); fitTo('width'); return; }
   if(mod&&(e.code==='BracketLeft'||e.code==='BracketRight')&&tool==='text'){ e.preventDefault(); turnText(e.code==='BracketLeft'?-90:90); return; }
   if(mod&&(e.code==='BracketLeft'||e.code==='BracketRight')&&tool==='select'&&(selImg||selText)){ e.preventDefault();
@@ -5263,15 +5331,15 @@ function editPage(){
 $('pgInfo').onclick=editPage;
 /* zoom box: type a number (85, 85%, 62.5) + Enter; Esc puts the old value back; ▾ = presets */
 const zIn=$('zoomPct');
-function fmtZoom(z){ const p=Math.round(z*1000)/10; return (Number.isInteger(p)?p:p.toFixed(1))+'%'; }
+function fmtZoom(z){ const p=Math.round(z/PT*1000)/10; return (Number.isInteger(p)?p:p.toFixed(1))+'%'; }
 function showZoom(){ const el=$('zoomPct'); if(document.activeElement!==el) el.value=pages.length?fmtZoom(zoom):'–'; }
 function zoomTo(z){ const r=viewerEl.getBoundingClientRect(); applyZoom(z, r.left+r.width/2, r.top+r.height/2); }
 function fitTo(m){ if(!pages.length) return; fitMode=m; goToPage(current); }
 function commitZoom(){
   const m=zIn.value.replace(',','.').match(/\d+(\.\d+)?/);
   if(!m||!pages.length){ showZoom(); return; }
-  const want=+m[0]/100, z=Math.max(ZMIN,Math.min(ZMAX,want));
-  if(z!==want) toast(`ซูมได้ ${ZMIN*100}% ถึง ${ZMAX*100}%`);
+  const want=+m[0]/100*PT, z=Math.max(ZMIN,Math.min(ZMAX,want));
+  if(z!==want) toast(`ซูมได้ ${fmtZoom(ZMIN)} ถึง ${fmtZoom(ZMAX)}`);
   if(Math.abs(z-zoom)>1e-4||fitMode) zoomTo(z);
   showZoom();
 }
@@ -5292,9 +5360,9 @@ $('zoomMenu').onclick=e=>{
   showMenu($('zoomMenu'),[
     {label:'พอดีทั้งหน้า', key:'Ctrl+0', checked:fitMode==='page', action:()=>fitTo('page')},
     {label:'พอดีความกว้าง', key:'Ctrl+2', checked:fitMode==='width', action:()=>fitTo('width')},
-    {label:'ขนาดจริง', key:'Ctrl+1', checked:!fitMode&&Math.abs(zoom-1)<.005, action:()=>zoomTo(1)},
+    {label:'ขนาดจริง', key:'Ctrl+1', checked:!fitMode&&Math.abs(zoom-PT)<.005, action:()=>zoomTo(PT)},
     {sep:true},
-    ...[.25,.5,.75,1,1.25,1.5,2,3,4,5].map(z=>({label:`${Math.round(z*100)}%`, checked:!fitMode&&Math.abs(zoom-z)<.005, action:()=>zoomTo(z)})),
+    ...[.25,.5,.75,1,1.25,1.5,2,3,4].map(z=>({label:`${Math.round(z*100)}%`, checked:!fitMode&&Math.abs(zoom-z*PT)<.005, action:()=>zoomTo(z*PT)})),
   ]);
 };
 
