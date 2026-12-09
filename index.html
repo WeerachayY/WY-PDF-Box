@@ -774,7 +774,7 @@ function saveSettings(){
   try{ localStorage.setItem(SETTINGS_KEY, JSON.stringify({tool,lastDrawTool,color,recent,sizes,textFont,textBold,snapQ,viewMode,backupOn,shapeKind,shapeFill,shapeFillColor,textBg,userName,markColors})); }catch(e){}
 }
 
-const APP_VERSION = '3.4.0-beta.1';
+const APP_VERSION = '3.4.1-beta.1';
 const $ = id => document.getElementById(id);
 const viewerEl=$('viewer'), wrap=$('pageWrap'),
       pdfCv=$('pdfCanvas'), ovCv=$('ovCanvas'), octx=ovCv.getContext('2d'), txtIn=$('txtIn'),
@@ -5875,17 +5875,6 @@ function crossPurpose(s){                           // -> 1 or 2 lines: "ใช�
   if(!/เท่านั้น$/.test(ls[ls.length-1])) ls[ls.length-1]+=' เท่านั้น';
   return ls;
 }
-function splitBalanced(t,F){                         // two lines of about equal width, broken between words
-  mctx.font=fontCss(F,100);
-  const segs=segW?[...segW.segment(t)].map(x=>x.segment):t.split(/(\s+)/);
-  let best=null, at='';
-  for(let i=1;i<segs.length;i++){
-    at+=segs[i-1]; const a=at.trim(), b=segs.slice(i).join('').trim(); if(!a||!b) continue;
-    const w=Math.max(mctx.measureText(a).width,mctx.measureText(b).width);
-    if(!best||w<best.w) best={w,l:[a,b]};
-  }
-  return best?best.l:[t];
-}
 /* the objects for a box R on a page of size d (page units) */
 function crossMarks(R,o,d,sigImg){
   const out=[], col=o.color, F={font:'sys', bold:true};
@@ -5894,10 +5883,7 @@ function crossMarks(R,o,d,sigImg){
   const band=R.w*R.h/L, dateL=o.date?[`วันที่ ${thaiDateLong()}`]:[];       // band: room from the diagonal to the corners
   const fit=ls=>{ mctx.font=fontCss(F,100); const w1=Math.max(1,...ls.map(t=>mctx.measureText(t).width/100));
     return Math.min(36, L*.8/w1, band*.42/(Math.max(1,ls.length)*1.3+.7)); };
-  let pur=crossPurpose(o.purpose);
-  if(pur.length===1){ const two=splitBalanced(pur[0],F);            // long text: two lines if that makes it clearly bigger
-    if(two.length===2&&fit([...two,...dateL])>=fit([...pur,...dateL])*1.15) pur=two; }
-  const lines=[...pur,...dateL], N=Math.max(1,lines.length);
+  const lines=[...crossPurpose(o.purpose),...dateL], N=Math.max(1,lines.length);   // lines exactly as typed (Enter = new line)
   const fs=Math.max(6,fit(lines));
   const gap=lines.length?fs*(N*1.3+.7):Math.max(8,Math.min(24,band*.2)), lw=Math.max(1,Math.min(3,fs*.09));
   for(const sgn of [-1,1]){
@@ -5910,16 +5896,18 @@ function crossMarks(R,o,d,sigImg){
     out.push({type:'text', text:t, x:P.x, y:P.y+fs*.35, size:fs, color:col, font:'sys', bold:true, rot:Math.round(th*1800/Math.PI)/10, cross:true});
   });
   if(o.certify){                                     // "สำเนาถูกต้อง", signature, (name) — below the box, or inside its corner
+    // no saved signature: leave empty room (about 1.5 cm on paper) to sign with a pen after printing
     const fb=Math.max(8,Math.min(16,Math.min(R.w,R.h)*.085)), st=sigImg?imgStore.get(sigImg):null;
-    const sw=st?Math.min(fb*7,R.w*.45):0, sh=st?sw*st.h/st.w:0, nm=(o.name||'').trim();
+    const sw=Math.min(fb*7,R.w*.45), sh=st?sw*st.h/st.w:42, nm=(o.name||'').trim();
     const rows=[['สำเนาถูกต้อง',fb]].concat(nm?[[`(${nm})`,fb*.85]]:[]);
     const bw=Math.max(sw,...rows.map(([t,s])=>{ mctx.font=fontCss({font:'sys'},s); return mctx.measureText(t).width; }));
-    const bh=fb*1.3+(sh?sh+fb*.2:0)+(nm?fb*1.2:0);
+    const bh=fb*1.3+sh+fb*.2+(nm?fb*1.2:0);
     const below=R.y+R.h+6+bh<=d.h, x1=Math.min(d.w-4,R.x+R.w)-(below?0:6), y0=below?R.y+R.h+6:R.y+R.h-bh-6, cx=x1-bw/2;
     mctx.font=fontCss({font:'sys'},fb);
     out.push({type:'text', text:'สำเนาถูกต้อง', x:cx-mctx.measureText('สำเนาถูกต้อง').width/2, y:y0+fb, size:fb, color:col, font:'sys', bold:false, cross:true});
     let y=y0+fb*1.3;
-    if(st){ out.push({type:'img', id:sigImg, x:cx-sw/2, y, w:sw, h:sh, rot:0, sig:true, cross:true}); y+=sh+fb*.2; }
+    if(st) out.push({type:'img', id:sigImg, x:cx-sw/2, y, w:sw, h:sh, rot:0, sig:true, cross:true});
+    y+=sh+fb*.2;
     if(nm){ const s=fb*.85; mctx.font=fontCss({font:'sys'},s); out.push({type:'text', text:`(${nm})`, x:cx-mctx.measureText(`(${nm})`).width/2, y:y+fb*.95, size:s, color:col, font:'sys', bold:false, cross:true}); }
   }
   return out;
@@ -5960,12 +5948,12 @@ async function crossDialog(){
   const r=await openDialog(`<div class="box wide" role="dialog" aria-label="ขีดคร่อมสำเนา"><b>ขีดคร่อมสำเนา</b>
       <span class="note">สำหรับสำเนาบัตรประชาชน ทะเบียนบ้าน ฯลฯ — เส้นและข้อความพาดผ่านตัวบัตร ให้เอาไปใช้เรื่องอื่นไม่ได้</span>
       <canvas class="crossPv" width="720" height="300"></canvas>
-      <div class="fRow"><label>ใช้สำหรับ <span style="font-weight:400">— ยาวเกินจะขึ้น 2 บรรทัดให้เอง หรือกด Enter ขึ้นบรรทัดใหม่</span></label><textarea data-k="purpose" rows="2" maxlength="160" spellcheck="false" style="resize:none;border:1px solid var(--line);border-radius:var(--r);padding:6px 8px;font:inherit;line-height:1.4;background:var(--panel);color:var(--ink)" placeholder="เช่น สมัครฝึกงาน บริษัท เอบีซี จำกัด"></textarea></div>
+      <div class="fRow"><label>ใช้สำหรับ <span style="font-weight:400">— ข้อความยาว กด Enter แบ่งเป็น 2 บรรทัดได้</span></label><textarea data-k="purpose" rows="2" maxlength="160" spellcheck="false" style="resize:none;border:1px solid var(--line);border-radius:var(--r);padding:6px 8px;font:inherit;line-height:1.4;background:var(--panel);color:var(--ink)" placeholder="เช่น สมัครฝึกงาน บริษัท เอบีซี จำกัด"></textarea></div>
       <label class="fInline"><input type="checkbox" data-k="date"> ใส่วันที่ (${thaiDateLong()})</label>
       <label class="fInline"><input type="checkbox" data-k="certify"> เขียน "สำเนาถูกต้อง" และลงชื่อ</label>
       <div class="fInline" data-k="certRow">
         <select data-k="sig" style="height:32px;border:1px solid var(--line);border-radius:8px;padding:0 6px;font:inherit">
-          <option value="">ไม่ใส่ลายเซ็น</option>${sigs.map((s,i)=>`<option value="${s.id}">ลายเซ็น ${i+1}</option>`).join('')}</select>
+          <option value="">เว้นที่ให้เซ็นด้วยปากกา</option>${sigs.map((s,i)=>`<option value="${s.id}">ลายเซ็น ${i+1}</option>`).join('')}</select>
         <input type="text" data-k="name" maxlength="60" placeholder="ชื่อ-นามสกุล (ไม่ใส่ก็ได้)" spellcheck="false" style="flex:1;min-width:160px;height:32px;border:1px solid var(--line);border-radius:8px;padding:0 8px;font:inherit">
       </div>
       <div class="fInline">สี <span class="sigTools" data-k="clr"></span></div>
@@ -5987,11 +5975,13 @@ async function crossDialog(){
         o.purpose=$q('purpose').value; o.date=$q('date').checked; o.certify=$q('certify').checked; o.name=$q('name').value; o.sig=$q('sig').value;
         $q('certRow').hidden=!o.certify;
         sig=o.certify?await sigImgFor(o.sig):null;
-        c.setTransform(2,0,0,2,0,0); c.fillStyle='#F1F3F6'; c.fillRect(0,0,360,150);
-        const R={x:70,y:10,w:206,h:128};                // a card, roughly to scale
-        c.fillStyle='#fff'; c.strokeStyle='#C9CFD8'; c.lineWidth=1; c.beginPath(); c.roundRect?c.roundRect(R.x,R.y,R.w,R.h,8):c.rect(R.x,R.y,R.w,R.h); c.fill(); c.stroke();
-        c.fillStyle='#E5E7EB'; c.fillRect(R.x+12,R.y+30,46,58); [0,1,2,3].forEach(i=>c.fillRect(R.x+70,R.y+34+i*14,110-i*18,6));
-        drawAnnots(c,crossMarks(R,o,{w:360,h:150},sig));
+        // drawn in page points: an ID card at real size (85.6 × 54 mm) with the room below it the result will use
+        const k=150/256, PW=360/k, R={x:(PW-243)/2, y:o.certify?14:52, w:243, h:153};
+        c.setTransform(2*k,0,0,2*k,0,0); c.fillStyle='#F1F3F6'; c.fillRect(0,0,PW,256);
+        c.fillStyle='#fff'; c.strokeStyle='#C9CFD8'; c.lineWidth=1/k; c.beginPath(); c.roundRect?c.roundRect(R.x,R.y,R.w,R.h,10):c.rect(R.x,R.y,R.w,R.h); c.fill(); c.stroke();
+        c.fillStyle='#E5E7EB'; c.fillRect(R.x+R.w*.06,R.y+R.h*.24,R.w*.22,R.h*.45);
+        [0,1,2,3].forEach(i=>c.fillRect(R.x+R.w*.34,R.y+R.h*(.27+i*.11),R.w*(.53-i*.09),R.h*.047));
+        drawAnnots(c,crossMarks(R,o,{w:PW,h:256},sig));
       };
       d.addEventListener('input',pv); d.addEventListener('change',pv); pv();
       const go=mode=>{ pv().then(()=>{ crossOpts={...o}; try{ localStorage.setItem('wy-cross',JSON.stringify(crossOpts)); }catch(e){} done({mode,o:{...o},sig}); }); };
