@@ -522,6 +522,9 @@ select.fieldIn{padding:0}
     <button class="tbtn" id="btnSign" title="ลายเซ็น — เซ็นใหม่ หรือใช้ลายเซ็นที่บันทึกไว้">
       <svg width="17" height="17" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M1.8 11.6c1.4-2.6 2.6-6.4 3.9-6.4 1.6 0-.9 5.6.8 5.6 1.2 0 1.6-2.8 2.7-2.8.9 0 .7 2 1.9 2 .8 0 1.4-.8 2.4-.9"/><path d="M2 14h12" stroke-width="1.1"/></svg>
     </button>
+    <button class="tbtn" id="btnImage" title="รูปภาพ — แปะรูปจากเครื่อง หรือวางรูปจากคลิปบอร์ด">
+      <svg width="17" height="17" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.8" width="12" height="10.4" rx="1.6"/><path d="m2.4 11.6 3.5-3.5 2.6 2.6 1.8-1.8 3.3 3.3"/><circle cx="10.6" cy="5.9" r="1.1"/></svg>
+    </button>
   </div>
 
   <div class="swatches" id="swatches"></div>
@@ -781,7 +784,7 @@ function saveSettings(){
   try{ localStorage.setItem(SETTINGS_KEY, JSON.stringify({tool,lastDrawTool,color,recent,sizes,textFont,textBold,snapQ,viewMode,backupOn,shapeKind,shapeFill,shapeFillColor,textBg,userName,markColors})); }catch(e){}
 }
 
-const APP_VERSION = '3.5.0-beta.1';
+const APP_VERSION = '3.5.1-beta.1';
 const $ = id => document.getElementById(id);
 const viewerEl=$('viewer'), wrap=$('pageWrap'),
       pdfCv=$('pdfCanvas'), ovCv=$('ovCanvas'), octx=ovCv.getContext('2d'), txtIn=$('txtIn'),
@@ -1503,7 +1506,7 @@ function imageDialog(list, mode, where, opt={}){
       if(hasWhere){ q('#imWhere').value=o.where; q('#imWhereRow').hidden=!isIns(); }
       if(offerDest||offerPlace) d.querySelectorAll('#imDest button').forEach(b=>b.classList.toggle('on',b.dataset.v===o.dest));
       q('#imSize').closest('.bkRow').hidden=placing; q('#imOrient').closest('.bkRow').hidden=placing;
-      q('.imTitle').textContent= placing ? `วางรูปจากคลิปบอร์ด · ${N} รูป` : `${isIns()?'แทรกรูปเป็นหน้า':'ไฟล์ใหม่จากรูปภาพ'} · ${N} รูป`;
+      q('.imTitle').textContent= placing ? `แปะรูปบนหน้า · ${N} รูป` : `${isIns()?'แทรกรูปเป็นหน้า':'ไฟล์ใหม่จากรูปภาพ'} · ${N} รูป`;
       q('[data-act=ok]').textContent = placing ? `แปะ${N>1?` ${N} `:''}รูปบนหน้า ${current+1}` : isIns() ? `แทรก ${N} หน้า` : `สร้างไฟล์ ${N} หน้า`;
       draw();
     }
@@ -2964,7 +2967,7 @@ async function clipboardImages(){
     return out;
   }catch(err){
     console.error(err);
-    toast('อ่านคลิปบอร์ดไม่ได้ — ให้อนุญาตการเข้าถึงคลิปบอร์ด หรือกด Ctrl+V แทน');
+    toast(coarse()?'อ่านคลิปบอร์ดไม่ได้ — กดอนุญาตให้เว็บนี้เข้าถึงคลิปบอร์ด แล้วลองอีกครั้ง':'อ่านคลิปบอร์ดไม่ได้ — ให้อนุญาตการเข้าถึงคลิปบอร์ด หรือกด Ctrl+V แทน');
     return [];
   }
 }
@@ -5660,6 +5663,16 @@ async function useSig(s){
   armPlacing(id, 150, {sig:true}, 'วางลายเซ็นแล้ว — ลากมุมเพื่อปรับขนาด, ลากเพื่อย้าย');
 }
 let sigUrls=[];
+/* pictures on top of the page: from the device (gallery / camera on phones) or the clipboard — phones have no Ctrl+V */
+const coarse=()=>matchMedia('(pointer:coarse)').matches;
+$('btnImage').onclick=e=>{
+  e.stopPropagation();
+  if(!pages.length){ toast('เปิดไฟล์ก่อน แล้วค่อยแปะรูป'); return; }
+  const put=fs=>{ if(fs.length) imagesFlow(fs,'insert',undefined,{place:true}); };
+  showMenu($('btnImage'),[{head:`แปะรูปบนหน้า ${current+1}`},
+    {label:'แปะรูปจากเครื่อง…', sub:coarse()?'แกลเลอรี กล้อง หรือไฟล์':'JPG PNG WebP · เลือกได้หลายรูป', action:async()=>put(await pickImages())},
+    {label:'วางรูปจากคลิปบอร์ด', sub:'รูปที่คัดลอกไว้ หรือภาพแคปหน้าจอ', key:coarse()?'':'Ctrl+V', action:async()=>put(await clipboardImages())}]);
+};
 $('btnSign').onclick=async e=>{
   e.stopPropagation();
   if(!pages.length){ toast('เปิดไฟล์ก่อน แล้วค่อยเซ็น'); return; }
