@@ -405,6 +405,16 @@ select.fieldIn{padding:0}
 .fRow textarea{border:1px solid var(--line);border-radius:var(--r);padding:6px 8px;font:inherit;line-height:1.45;background:var(--panel);color:var(--ink);width:100%;resize:none}
 .fRow textarea:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 2px var(--accent-soft)}
 .fRow input[type=range]{width:100%}
+.dateCtl{display:inline-flex;align-items:center;gap:2px;flex-wrap:wrap}
+.dateCtl .dcBtn{width:28px;height:28px;border:1px solid var(--line);border-radius:7px;background:var(--panel);color:var(--ink);font:600 16px/1 inherit;cursor:pointer;display:inline-flex;align-items:center;justify-content:center}
+.dateCtl .dcBtn:hover{background:var(--bg)}
+.dateCtl .dcDay{position:relative;display:inline-flex;align-items:center;height:28px;padding:0 9px;border:1px solid var(--line);border-radius:7px;background:var(--panel);font-weight:600;cursor:pointer;white-space:nowrap}
+.dateCtl .dcDay input{position:absolute;inset:0;width:100%;height:100%;opacity:0;cursor:pointer;border:0;padding:0}
+.dateCtl .dcWarn{color:#C2410C;font-size:12px;margin-left:6px;white-space:nowrap}
+.dateCtl .dcWarn button{border:0;background:none;color:var(--accent);font:inherit;text-decoration:underline;cursor:pointer;padding:0}
+.dateCtl.off{opacity:.45;pointer-events:none}
+.menu .mrow{display:flex;align-items:center;gap:8px;padding:6px 10px 6px 12px;flex-wrap:wrap}
+.menu .mrow>label{display:inline-flex;align-items:center;gap:6px;cursor:pointer}
 .dotc.orig{background:conic-gradient(#B91C1C,#7E22CE,#1D4ED8,#15803D,#A16207,#B91C1C)}
 
 /* ---------- Toast / loading ---------- */
@@ -784,7 +794,7 @@ function saveSettings(){
   try{ localStorage.setItem(SETTINGS_KEY, JSON.stringify({tool,lastDrawTool,color,recent,sizes,textFont,textBold,snapQ,viewMode,backupOn,shapeKind,shapeFill,shapeFillColor,textBg,userName,markColors})); }catch(e){}
 }
 
-const APP_VERSION = '3.5.1-beta.1';
+const APP_VERSION = '3.6.0-beta.1';
 const $ = id => document.getElementById(id);
 const viewerEl=$('viewer'), wrap=$('pageWrap'),
       pdfCv=$('pdfCanvas'), ovCv=$('ovCanvas'), octx=ovCv.getContext('2d'), txtIn=$('txtIn'),
@@ -1575,6 +1585,7 @@ function showMenu(at, items){
   for(const it of items){
     if(it.sep){ const d=document.createElement('div'); d.className='msep'; m.appendChild(d); continue; }
     if(it.head){ const d=document.createElement('div'); d.className='mhead'; d.textContent=it.head; m.appendChild(d); continue; }
+    if(it.node){ const d=document.createElement('div'); d.className='mrow'; d.appendChild(it.node); m.appendChild(d); continue; }
     const b=document.createElement('button'); b.disabled=!!it.disabled; b.setAttribute('role','menuitem');
     const tick=document.createElement('span'); tick.className='mtick'; tick.textContent=it.checked?'✓':'';
     if(it.color){ const c=document.createElement('i'); c.className='mclr'; c.style.background=it.color; tick.appendChild(c); }
@@ -1594,7 +1605,7 @@ function showMenu(at, items){
   m.style.top=Math.max(8,Math.min(innerHeight-m.offsetHeight-8,y))+'px';
 }
 document.addEventListener('pointerdown',e=>{ if(menuEl&&!menuEl.contains(e.target)) closeMenu(); },true);
-window.addEventListener('blur',closeMenu);
+window.addEventListener('blur',()=>{ if(!keepMenu) closeMenu(); });
 /* a dialog with buttons; resolves to the chosen value (null = cancelled) */
 function ask(title, note, options){
   return new Promise(res=>{
@@ -3932,11 +3943,11 @@ function finishPoly(cancel=false){
   redrawOverlay(); const i=pages.indexOf(p); if(i>=0) refreshThumbCanvas(i);
 }
 /* stamps and signatures: armed with a picture, the next click on a page puts it there */
-function armPlacing(id, w, meta, done){
+function armPlacing(id, w, meta, done, after){
   if(!pages.length) return;
   if(txtIn.style.display==='block') commitText();
   if(polyDraft) finishPoly();
-  placing={id, w, meta, done, pos:null};
+  placing={id, w, meta, done, after, pos:null};
   ovCv.style.cursor='copy';
   toast('คลิกบนหน้าตรงที่ต้องการวาง · Esc = ยกเลิก');
 }
@@ -3959,7 +3970,10 @@ function placeAt(p,pos){
   pushUndo(p);
   const a={type:'img', id:pl.id, x:Math.max(0,Math.min(d.w-w,pos.x-w/2)), y:Math.max(0,Math.min(d.h-h,pos.y-h/2)), w, h, rot:0, ...(pl.meta||{})};
   p.annots.push(a);
-  setTool('select'); selImg=a; selText=null; selShape=null;
+  const more=pl.after?pl.after(p,a)||[]:[];
+  setTool('select');
+  if(more.length){ const g=newGid(); a.g=g; for(const x of more){ x.g=g; p.annots.push(x); } selectSet([a,...more]); }
+  else { selImg=a; selText=null; selShape=null; }
   redrawOverlay(); refreshThumbCanvas(current);
   toast(pl.done||'วางแล้ว — ลากย้าย, ลากมุมเพื่อย่อขยาย, ✕ เพื่อลบ');
 }
@@ -5481,7 +5495,30 @@ function avgInk(cv){                                 // the colour of the marks,
   if(!n) return '#1D4ED8';
   return '#'+[r,g,b].map(v=>Math.round(v/n).toString(16).padStart(2,'0')).join('');
 }
-const thaiDate=()=>new Date().toLocaleDateString('th-TH',{day:'numeric',month:'short',year:'numeric'});
+/* the date written on cross-outs and stamps: today unless the person picks another day. Cross-outs and stamps
+   keep their own date (a copy may carry the day it was handed in, an "approved" stamp the day it was approved);
+   kept only while the app is open, so it is today again after the app is closed. */
+const noon=d=>{ const x=new Date(d); x.setHours(12,0,0,0); return x; };
+const workDate={cross:noon(new Date()), stamp:noon(new Date())};
+const isToday=d=>noon(d).getTime()===noon(new Date()).getTime();
+const thFmt=(d,month)=>d.toLocaleDateString('th-TH',{day:'numeric',month,year:'numeric'});
+const thaiDate=()=>thFmt(workDate.stamp,'short');
+let keepMenu=false;                                 // a phone's calendar takes the focus: don't close the menu under it
+/* ‹ day › — arrows move a day, the day opens a calendar; says so when it isn't today */
+function dateControl(key, onChange, long){
+  const w=document.createElement('span'); w.className='dateCtl';
+  w.innerHTML=`<button type="button" class="dcBtn" data-d="-1" aria-label="วันก่อนหน้า" title="วันก่อนหน้า">‹</button><label class="dcDay" title="เลือกจากปฏิทิน"><span></span><input type="date" aria-label="เลือกวันที่"></label><button type="button" class="dcBtn" data-d="1" aria-label="วันถัดไป" title="วันถัดไป">›</button><span class="dcWarn" hidden>ไม่ใช่วันนี้ · <button type="button">กลับเป็นวันนี้</button></span>`;
+  const inp=w.querySelector('input'), lab=w.querySelector('.dcDay span'), warn=w.querySelector('.dcWarn');
+  const iso=d=>`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
+  const show=()=>{ const d=workDate[key]; lab.textContent=thFmt(d,long?'long':'short'); inp.value=iso(d); warn.hidden=isToday(d); };
+  const set=d=>{ workDate[key]=noon(d); show(); onChange&&onChange(); };
+  w.querySelectorAll('.dcBtn').forEach(b=>b.onclick=e=>{ e.stopPropagation(); const d=new Date(workDate[key]); d.setDate(d.getDate()+ +b.dataset.d); set(d); });
+  inp.onclick=e=>{ e.stopPropagation(); keepMenu=true; try{ inp.showPicker(); }catch(_){} };
+  inp.onchange=e=>{ e.stopPropagation(); if(inp.value){ const [y,m,dd]=inp.value.split('-').map(Number); set(new Date(y,m-1,dd,12)); } setTimeout(()=>keepMenu=false,400); };
+  inp.onblur=()=>setTimeout(()=>keepMenu=false,400);
+  warn.querySelector('button').onclick=e=>{ e.stopPropagation(); set(new Date()); };
+  w.refresh=show; show(); return w;
+}
 const stampLines=t=>{ const l=String(t||'').split(/\r?\n/).map(x=>x.trim()).filter(Boolean).slice(0,3); return l.length?l:['']; };
 function stampCanvas(st, logo){
   const S=4, F=FONTS.sys.css, L1=stampLines(st.th), n=L1.length;
@@ -5518,7 +5555,14 @@ async function useStamp(st){
   if(st.img){                                        // a real rubber stamp from a photo: placed as it is
     const r=await stampImgRec(st.img); if(!r){ toast('ไม่พบรูปตรานี้ในเครื่องนี้'); return; }
     const id=await storeImage(new File([r.bytes],'stamp.png',{type:'image/png'}));
-    armPlacing(id, Math.round(Math.min(200,110*Math.sqrt(r.w/r.h))), {stamp:{th:label, en:'', c:st.c}}, `วางตรา "${label}" แล้ว — ลากย้าย, ลากมุมเพื่อย่อขยาย, จุดกลมด้านบนเพื่อหมุน`);
+    // the date under it (an ordinary text, grouped with the picture, so it can still be corrected)
+    const under=st.dateBelow&&stampOpts.date ? (p,a)=>{
+      const sz=Math.max(7,Math.min(16,a.w*.11)), t=thaiDate(); mctx.font=fontCss({font:'sys',bold:true},sz);
+      const tw=mctx.measureText(t).width, d=dispSize(p); let y=a.y+a.h+sz*1.15; if(y>d.h-2) y=a.y-sz*.4;
+      return [{type:'text', text:t, x:a.x+a.w/2-tw/2, y, size:sz, color:st.c, font:'sys', bold:true, rot:0}];
+    } : null;
+    armPlacing(id, Math.round(Math.min(200,110*Math.sqrt(r.w/r.h))), {stamp:{th:label, en:'', c:st.c}},
+      under?`วางตรา "${label}" พร้อมวันที่แล้ว — ลากย้าย/ย่อขยายทั้งชุด, คลิกวันที่อีกครั้งเพื่อแก้`:`วางตรา "${label}" แล้ว — ลากย้าย, ลากมุมเพื่อย่อขยาย, จุดกลมด้านบนเพื่อหมุน`, under);
     return;
   }
   const {cv,w}=stampCanvas(st, await stampPic(st.logo));
@@ -5593,6 +5637,7 @@ function realStampDialog(){
       <div class="fInline"><small>น้อย</small><input type="range" data-k="str" min="0" max="100" value="50" style="flex:1"><small>มาก</small></div></div>
     <div class="fRow"><label>สีหมึก</label><div class="sigTools" data-k="clr"></div></div>
     <div class="fRow"><label>ชื่อในรายการตรา</label><input type="text" data-k="name" maxlength="40" spellcheck="false"></div>
+    <label class="fInline"><input type="checkbox" data-k="dateBelow"> ใส่วันที่ใต้ตรา <small style="color:var(--muted)">— ใช้วันที่จากเมนูตรา</small></label>
     <span class="fHint">เก็บในเครื่องนี้เท่านั้น · ก่อนส่งไฟล์ บันทึกแบบปลอดภัย (ทำเป็นภาพ) เพื่อไม่ให้ใครดึงตราออกไปใช้ต่อได้ง่าย ๆ</span>
     <div class="bkBtns"><button class="btn link" data-act="cancel">ยกเลิก</button><button class="btn primary" data-act="ok" disabled>บันทึกและใช้</button></div></div>`;
   const used=new Set(customStamps().map(x=>x.th)); let nm='ตรายาง', k=2; while(used.has(nm)) nm=`ตรายาง ${k++}`;
@@ -5617,7 +5662,7 @@ function realStampDialog(){
   let busy=false;
   const ok=async()=>{
     if(!out||busy) return; busy=true;
-    const st={th:name.value.trim()||nm, img:await putStampImg(out), c:col||avgInk(out)};
+    const st={th:name.value.trim()||nm, img:await putStampImg(out), c:col||avgInk(out), dateBelow:$q('[data-k=dateBelow]').checked};
     await saveCustomStamps([st,...customStamps().filter(x=>x.th!==st.th)]); done(); useStamp(st);
   };
   const key=e=>{ if(e.key==='Escape'){ e.preventDefault(); e.stopPropagation(); done(); }
@@ -5639,7 +5684,7 @@ $('btnStamp').onclick=async e=>{
     {sep:true},{head:'เลือกตรา แล้วคลิกบนหน้าตรงที่จะวาง'}];
   for(const st of [...STAMPS,...custom]){
     const lbl=stampLines(st.th).join(' ');
-    items.push(st.img?{label:lbl, sub:'ตรายางจริง', img:pics[st.img], action:()=>useStamp(st)}
+    items.push(st.img?{label:lbl, sub:'ตรายางจริง'+(st.dateBelow?' · มีวันที่':''), img:pics[st.img], action:()=>useStamp(st)}
                      :{label:lbl, sub:[st.logo?'มีโลโก้':'',st.en].filter(Boolean).join(' · '), color:st.c, action:()=>useStamp(st)});
   }
   items.push({sep:true},
@@ -5649,7 +5694,11 @@ $('btnStamp').onclick=async e=>{
       const pick=await ask('ลบตราประทับที่สร้างเอง','',[...custom.map(s=>({label:stampLines(s.th).join(' '), sub:s.img?'ตรายางจริง':s.en, value:s})),{label:'ปิด', value:null, link:true}]);
       if(pick){ await saveCustomStamps(customStamps().filter(x=>x.th!==pick.th)); toast(`ลบตรา "${stampLines(pick.th).join(' ')}" แล้ว`); } }}]:[]),
     {sep:true},
-    {label:'ใส่วันที่บนตรา', checked:stampOpts.date, action:()=>{ stampOpts.date=!stampOpts.date; saveStampOpts(); }},
+    {node:(()=>{ const f=document.createDocumentFragment(), l=document.createElement('label'), cb=document.createElement('input');
+      cb.type='checkbox'; cb.checked=stampOpts.date; l.append(cb,' วันที่บนตรา');
+      const dc=dateControl('stamp'); dc.classList.toggle('off',!stampOpts.date);
+      cb.onchange=()=>{ stampOpts.date=cb.checked; saveStampOpts(); dc.classList.toggle('off',!cb.checked); };
+      f.append(l,dc); return f; })()},
     {label:'ใส่ชื่อบนตรา', sub:userName?userName:'ยังไม่ได้ตั้งชื่อ', checked:stampOpts.name&&!!userName, action:()=>{ if(!userName) askUserName(); else { stampOpts.name=!stampOpts.name; saveStampOpts(); } }},
     {label:'ตั้งชื่อผู้ตรวจ…', action:askUserName});
   showMenu($('btnStamp'),items);
@@ -6032,7 +6081,7 @@ async function mergeDialog(){
 let crossOpts={purpose:'', date:true, certify:true, name:'', sig:'', color:'#1D4ED8'};
 try{ Object.assign(crossOpts, JSON.parse(localStorage.getItem('wy-cross')||'{}')); }catch(e){}
 const CROSS_COLORS=[['น้ำเงิน','#1D4ED8'],['ดำ','#111827'],['แดง','#DC2626']];
-const thaiDateLong=()=>new Date().toLocaleDateString('th-TH',{day:'numeric',month:'long',year:'numeric'});
+const thaiDateLong=()=>thFmt(workDate.cross,'long');
 function crossPurpose(s){                           // -> 1 or 2 lines: "ใช้สำหรับ …" … "… เท่านั้น"
   const ls=String(s||'').split(/\r?\n/).map(x=>x.trim()).filter(Boolean).slice(0,2);
   if(!ls.length) return [];
@@ -6114,7 +6163,7 @@ async function crossDialog(){
       <span class="note">สำหรับสำเนาบัตรประชาชน ทะเบียนบ้าน ฯลฯ — เส้นและข้อความพาดผ่านตัวบัตร ให้เอาไปใช้เรื่องอื่นไม่ได้</span>
       <canvas class="crossPv" width="720" height="300"></canvas>
       <div class="fRow"><label>ใช้สำหรับ <span style="font-weight:400">— ข้อความยาว กด Enter แบ่งเป็น 2 บรรทัดได้</span></label><textarea data-k="purpose" rows="2" maxlength="160" spellcheck="false" style="resize:none;border:1px solid var(--line);border-radius:var(--r);padding:6px 8px;font:inherit;line-height:1.4;background:var(--panel);color:var(--ink)" placeholder="เช่น สมัครฝึกงาน บริษัท เอบีซี จำกัด"></textarea></div>
-      <label class="fInline"><input type="checkbox" data-k="date"> ใส่วันที่ (${thaiDateLong()})</label>
+      <div class="fInline"><label class="fInline"><input type="checkbox" data-k="date"> ใส่วันที่</label><span data-k="dateCtl"></span></div>
       <label class="fInline"><input type="checkbox" data-k="certify"> เขียน "สำเนาถูกต้อง" และลงชื่อ</label>
       <div class="fInline" data-k="certRow">
         <select data-k="sig" style="height:32px;border:1px solid var(--line);border-radius:8px;padding:0 6px;font:inherit">
@@ -6131,6 +6180,7 @@ async function crossDialog(){
       if(!o.name&&userName) o.name=userName;
       if(o.sig&&!sigs.some(s=>s.id===o.sig)) o.sig='';
       $q('purpose').value=o.purpose; $q('date').checked=o.date; $q('certify').checked=o.certify; $q('name').value=o.name; $q('sig').value=o.sig;
+      const dc=dateControl('cross',()=>pv(),true); $q('dateCtl').appendChild(dc);
       const row=$q('clr');
       for(const [nm,c] of CROSS_COLORS){ const b=document.createElement('button'); b.className='dotc'+(c===o.color?' on':''); b.style.background=c; b.title=nm;
         b.onclick=()=>{ o.color=c; row.querySelectorAll('.dotc').forEach(x=>x.classList.toggle('on',x===b)); pv(); }; row.appendChild(b); }
@@ -6138,7 +6188,7 @@ async function crossDialog(){
       let sig=null;
       const pv=async()=>{
         o.purpose=$q('purpose').value; o.date=$q('date').checked; o.certify=$q('certify').checked; o.name=$q('name').value; o.sig=$q('sig').value;
-        $q('certRow').hidden=!o.certify;
+        $q('certRow').hidden=!o.certify; dc.classList.toggle('off',!o.date);
         sig=o.certify?await sigImgFor(o.sig):null;
         // drawn in page points: an ID card at real size (85.6 × 54 mm) with the room below it the result will use
         const k=150/256, PW=360/k, R={x:(PW-243)/2, y:o.certify?14:52, w:243, h:153};
