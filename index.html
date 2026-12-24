@@ -242,7 +242,7 @@ aside{
 .btnSplit .btn.caret{border-radius:0 var(--r) var(--r) 0;border-left:none;padding:0 6px}
 .btnSplit .btn.primary.caret{border-left:1px solid rgba(255,255,255,.35)}
 .menu{position:fixed;z-index:70;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:5px;
-  min-width:210px;max-width:340px;box-shadow:0 8px 24px rgba(20,24,30,.16);font-size:13px}
+  min-width:210px;max-width:340px;max-height:calc(100dvh - 16px);overflow-y:auto;overscroll-behavior:contain;box-shadow:0 8px 24px rgba(20,24,30,.16);font-size:13px}
 .menu button{display:flex;align-items:center;gap:8px;width:100%;text-align:left;padding:7px 10px;border-radius:6px;color:var(--ink)}
 .menu button:hover:not(:disabled){background:var(--accent-soft)}
 .menu button:disabled{color:#B5BBC3}
@@ -728,14 +728,26 @@ select.fieldIn{padding:0}
 pdfjsLib.GlobalWorkerOptions.workerSrc =
   'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
 
+/* character maps (Chinese, Japanese, Korean text without embedded fonts) and symbol fonts: fetched only when a
+   file needs them, then kept by the service worker for offline use */
+const PDFJS_DATA='https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/';
+class CMapFetch{
+  constructor({baseUrl}){ this.base=baseUrl; }
+  async fetch({name}){
+    try{ const r=await fetch(`${this.base}${name}.bcmap`); if(!r.ok) throw new Error(r.status); return {cMapData:new Uint8Array(await r.arrayBuffer()), compressionType:1}; }
+    catch(err){ toast('ตัวหนังสือจีน/ญี่ปุ่น/เกาหลีบางส่วนอาจไม่แสดง — ต่ออินเทอร์เน็ตแล้วเปิดไฟล์นี้ใหม่อีกครั้ง'); throw err; }
+  }
+}
+const PDFJS_OPT={cMapUrl:PDFJS_DATA+'cmaps/', cMapPacked:true, CMapReaderFactory:CMapFetch, standardFontDataUrl:PDFJS_DATA+'standard_fonts/', useWorkerFetch:false};
+
 /* ---------------- state ---------------- */
 /* zoom is kept as screen px per PDF point; the % shown is real paper size like Acrobat / PDF-XChange (96 px per inch) */
 const PT = 96/72;
 const pixRatio = () => window.devicePixelRatio || 1;
-let docs = [];              // เอกสารต้นทางทั้งหมด [{pdf, bytes}]
+let docs = [];              // เอกสารต้นทางทั้งหมดของแท็บนี้ [{pdf, bytes}] — แต่ละหน้าชี้ไปที่ของตัวเองด้วย p.src
 let addMode = false;
 let baseName = 'document';
-let pages = [];             // {srcIndex,intrinsic,rot,baseW,baseH,annots[],undo[]}
+let pages = [];             // {src,srcIndex,intrinsic,rot,baseW,baseH,annots[],undo[]}
 let current = 0;
 let selected = new Set();   // page objects
 let zoom = 1, fitMode = 'width', rs = 1;   // rs = canvas pixels per PDF point actually rendered
@@ -794,7 +806,7 @@ function saveSettings(){
   try{ localStorage.setItem(SETTINGS_KEY, JSON.stringify({tool,lastDrawTool,color,recent,sizes,textFont,textBold,snapQ,viewMode,backupOn,shapeKind,shapeFill,shapeFillColor,textBg,userName,markColors})); }catch(e){}
 }
 
-const APP_VERSION = '3.6.0-beta.1';
+const APP_VERSION = '3.6.1-beta.1';
 const $ = id => document.getElementById(id);
 const viewerEl=$('viewer'), wrap=$('pageWrap'),
       pdfCv=$('pdfCanvas'), ovCv=$('ovCanvas'), octx=ovCv.getContext('2d'), txtIn=$('txtIn'),
@@ -817,7 +829,9 @@ let undoLog=[], redoLog=[];
 function logPush(e){ undoLog.push(e); if(undoLog.length>200) undoLog.shift(); redoLog.length=0; markDirty(); }
 function pushUndo(p){ p.undo.push(JSON.stringify(p.annots)); if(p.undo.length>30) p.undo.shift(); logPush({t:'a',p}); }
 function snapPages(){ logPush({t:'pg', pages:[...pages], current}); }
-function markDirty(){ if(activeTab&&!activeTab.dirty){ activeTab.dirty=true; renderTabs(); } }
+function markDirty(){ const t=activeTab; if(!t) return; t.rev=(t.rev||0)+1; if(!t.dirty){ t.dirty=true; renderTabs(); } }   // rev: tells a running save about later edits
+/* whatever is being typed goes into the page / the form first */
+function commitOpen(){ if(txtIn.style.display==='block') commitText(); if(fieldEd) commitField(); }
 
 /* ---------------- documents & tabs ----------------
    Each open file is a tab. A tab owns its own thumbnail list and page area in the page, plus
@@ -843,6 +857,7 @@ function newTab(name, handle){
           undoLog:[], redoLog:[], baseName:stripPdf(name), zoom:1, fitMode:'width', slots:[],
           sl:0, st:0, dirty:false, backedUp:false, thumbEl, stageEl};
 }
+const dropTabEls=t=>{ t.thumbEl.remove(); t.stageEl.remove(); };
 function stashTab(){
   const t=activeTab; if(!t) return;
   Object.assign(t,{docs,pages,current,selected,undoLog,redoLog,baseName,zoom,fitMode,slots,
@@ -850,8 +865,7 @@ function stashTab(){
 }
 function leaveTab(){
   if(!activeTab) return;
-  if(txtIn.style.display==='block') commitText();
-  if(fieldEd) commitField();
+  commitOpen();
   if(polyDraft) finishPoly();
   placing=null; crossArm=null;
   if(selText||selImg||selShape||selMulti){ selText=null; selImg=null; selShape=null; selMulti=null; redrawOverlay(); }
@@ -882,18 +896,21 @@ function activateTab(t, fresh=false){
   thumbList.hidden=false; stage.hidden=false;
   emptyThumbs.hidden=true; emptyStage.hidden=true;
   $('empty').style.display='none'; wrap.style.display='block';
-  ['btnSave','btnSaveMenu','btnAdd','btnSnap','btnPrint'].forEach(id=>$(id).disabled=false);
+  ['btnSaveMenu','btnAdd','btnSnap','btnPrint'].forEach(id=>$(id).disabled=false); saveUI();
   $('fname').textContent=t.name; $('statusbar').classList.remove('off');
   document.title=`${t.name} — WY Pdf Box`;
   renderSwatches();
   let done;
   if(fresh){ rebuildThumbs(); done=goToPage(0); }
   else{
-    slots.forEach(sl=>slotIO.observe(sl.el));
-    rebuildSlotsIfNeeded();
-    done=showPage(current);
-    viewerEl.scrollLeft=t.sl; viewerEl.scrollTop=t.st; navTop=viewerEl.scrollTop;
-    refreshSelInfo();
+    if(t.stale){ t.stale=false; rebuildThumbs(); done=goToPage(current); }      // pages were added while it was in the background
+    else{
+      slots.forEach(sl=>slotIO.observe(sl.el));
+      rebuildSlotsIfNeeded();
+      done=showPage(current);
+      viewerEl.scrollLeft=t.sl; viewerEl.scrollTop=t.st; navTop=viewerEl.scrollTop;
+      refreshSelInfo();
+    }
   }
   renderTabs(); saveSession(); renderOutline();
   if(!$('findBar').hidden&&$('findIn').value) Promise.resolve(done).then(()=>runFind());   // results belong to this tab now
@@ -907,7 +924,7 @@ function showEmpty(){
   stage=emptyStage; thumbList=emptyThumbs; emptyStage.hidden=false; emptyThumbs.hidden=false;
   emptyStage.appendChild(wrap); wrap.style.display='none';
   $('empty').style.display='';
-  ['btnSave','btnSaveMenu','btnAdd','btnSnap','btnPrint'].forEach(id=>$(id).disabled=true);
+  ['btnSaveMenu','btnAdd','btnSnap','btnPrint'].forEach(id=>$(id).disabled=true); saveUI();
   $('fname').textContent=''; document.title='WY Pdf Box';
   $('statusbar').classList.add('off'); $('pgSize').textContent=''; showZoom();
   $('pgInfo').textContent='–'; $('btnSaveSel').style.display='none';
@@ -947,17 +964,18 @@ function cycleTab(dir){
   activateTab(tabs[(i+dir+tabs.length)%tabs.length]);
 }
 async function closeTab(t){
+  if(t.saving){ toast(`กำลังบันทึก "${t.name}" อยู่ — ปิดได้เมื่อบันทึกเสร็จ`); return false; }
   if(t.dirty){
     if(t!==activeTab) await activateTab(t);
     const a=await ask(`บันทึกการแก้ไขใน "${t.name}" ก่อนปิดไหม?`, '', [
       {label:'บันทึก', value:'save', primary:true}, {label:'ไม่บันทึก', value:'discard'}, {label:'ยกเลิก', value:null, link:true}]);
     if(!a) return false;
-    if(a==='save' && !(await saveDoc())) return false;
+    if(a==='save'){ if(!(await saveDoc())) return false; if(t.dirty) return closeTab(t); }     // edited while it was saving: ask again
   }
   const i=tabs.indexOf(t);
   if(t===activeTab){ leaveTab(); activeTab=null; }
   tabs.splice(i,1);
-  t.slots.forEach(freeSlot); t.thumbEl.remove(); t.stageEl.remove();
+  t.slots.forEach(freeSlot); dropTabEls(t);
   // free the PDF engines this tab used, unless another tab still shows pages from them
   for(const d of t.docs) if(!tabs.some(o=>o.docs.includes(d))) { try{ d.pdf.destroy(); }catch(e){} }
   if(!activeTab){
@@ -975,7 +993,7 @@ window.addEventListener('beforeunload',e=>{
 async function parsePdf(file, into=docs){
   const buf = new Uint8Array(await file.arrayBuffer());
   const bytes = buf.slice();                      // เก็บสำเนาไว้ให้ pdf-lib
-  const task = pdfjsLib.getDocument({data:buf});
+  const task = pdfjsLib.getDocument({data:buf, ...PDFJS_OPT});
   let password='', cancelled=false;
   task.onPassword=(update,reason)=>{
     askPassword(file.name||'ไฟล์ PDF', reason===pdfjsLib.PasswordResponses.INCORRECT_PASSWORD).then(pw=>{
@@ -985,11 +1003,11 @@ async function parsePdf(file, into=docs){
   try{ pdf=await task.promise; }
   catch(err){ if(cancelled){ const e=new Error('cancelled'); e.cancelled=true; throw e; } throw err; }
   const d={pdf, bytes, enc:hasEncrypt(bytes), password, formVals:new Map()};
-  const di = into.length, list = [];
+  const list = [];
   for(let i=0;i<pdf.numPages;i++){
     const pg = await pdf.getPage(i+1);
     const vp0 = pg.getViewport({scale:1, rotation:0});
-    list.push({doc:di, srcIndex:i, intrinsic:norm(pg.rotate||0), rot:0,
+    list.push({src:d, srcIndex:i, intrinsic:norm(pg.rotate||0), rot:0,
                baseW:vp0.width, baseH:vp0.height, annots:[], undo:[]});
   }
   await restoreMarks(d, list);
@@ -998,19 +1016,21 @@ async function parsePdf(file, into=docs){
 }
 /* open a file in a new tab; the same file already open just brings its tab forward */
 async function openDocument(file, handle=null, name=null){
+  let t=null;
   try{
     if(handle) for(const t of tabs){
       if(t.handle && await t.handle.isSameEntry(handle).catch(()=>false)){ await activateTab(t); toast('ไฟล์นี้เปิดอยู่แล้ว'); return t; }
     }
     toast('กำลังเปิดไฟล์…');
-    const t=newTab(name||file.name, handle);
+    t=newTab(name||file.name, handle);
     t.pages=await parsePdf(file, t.docs);
     tabs.push(t);
     await activateTab(t, true);
     if(handle) addRecent(handle);
-    toast(`เปิดแล้ว · ${pages.length} หน้า`);
+    toast(t.docs.some(d=>d.marksLocked)?'เปิดแล้ว — มาร์กอัปเดิมในไฟล์นี้ดูได้แต่แก้ไขไม่ได้ (ไฟล์ถูกบันทึกโดยโปรแกรมอื่น)':`เปิดแล้ว · ${pages.length} หน้า`);
     return t;
   }catch(err){
+    if(t&&!tabs.includes(t)) dropTabEls(t);
     if(err?.cancelled){ toast('ยกเลิกการเปิดไฟล์'); return null; }
     console.error(err);
     toast('เปิดไฟล์ไม่สำเร็จ — ไฟล์อาจเสียหาย');
@@ -1033,7 +1053,7 @@ $('btnMerge2').onclick=()=>mergeDialog();
 $('fileIn').onchange=async e=>{
   const fs=[...e.target.files]; e.target.value='';
   const imgs=fs.filter(isImage), pdfs=fs.filter(f=>!isImage(f));
-  if(addMode&&pages.length){ if(pdfs[0]) chooseInsertPlace({file:pdfs[0]}); else if(imgs.length) imagesFlow(imgs,'insert'); return; }
+  if(addMode&&pages.length){ if(pdfs.length) await chooseInsertPlace({files:pdfs}); if(imgs.length) imagesFlow(imgs,'insert'); return; }
   for(const f of pdfs) await openDocument(f);
   if(imgs.length) imagesFlow(imgs,'new');
 };
@@ -1044,8 +1064,8 @@ const dropEl=$('drop');
 ['dragleave','drop'].forEach(ev=>window.addEventListener(ev,e=>{e.preventDefault();if(ev==='drop'||e.target===document.documentElement)dropEl.classList.remove('over');}));
 window.addEventListener('drop',async e=>{
   const all=[...(e.dataTransfer?.files||[])], fs=all.filter(isPdf), imgs=all.filter(isImage);
-  if((!fs.length&&!imgs.length)||e.target.closest?.('.thumb')) return;   // thumbnails handle their own drag-reorder
-  if(pages.length && e.target.closest?.('aside')){ if(fs[0]) chooseInsertPlace({file:fs[0]}); else imagesFlow(imgs,'insert'); return; }
+  if(!fs.length&&!imgs.length) return;
+  if(pages.length && e.target.closest?.('aside')){ if(fs.length) await chooseInsertPlace({files:fs}); if(imgs.length) imagesFlow(imgs,'insert'); return; }
   for(const f of fs) await openDocument(f);
   if(imgs.length) imagesFlow(imgs,'new');
 });
@@ -1070,43 +1090,57 @@ $('btnAdd').onclick=async()=>{
   if(src==='clip'){ const fs=await clipboardImages(); if(fs.length) imagesFlow(fs,'insert'); return; }
   if(src==='disk'){
     if(canFS){
-      let hs; try{ hs=await showOpenFilePicker({id:'wy-open', multiple:false, types:PDF_TYPES}); }
+      let hs; try{ hs=await showOpenFilePicker({id:'wy-open', multiple:true, types:PDF_TYPES}); }
       catch(e){ if(e.name!=='AbortError') console.error(e); return; }
-      chooseInsertPlace({file:await hs[0].getFile()});
+      chooseInsertPlace({files:await Promise.all(hs.map(h=>h.getFile()))});
     } else { addMode=true; $('fileIn').click(); }
   } else chooseInsertPlace({tab:src});
 };
 async function chooseInsertPlace(src){
-  const title = src.file ? src.file.name : src.tab.name;
+  const title = src.files ? (src.files.length>1?`${src.files.length} ไฟล์`:src.files[0].name) : src.tab.name;
   const where = await ask(title, 'ต้องการวางหน้าเหล่านี้ไว้ตรงไหน', [
     {label:'ไว้หน้าแรกสุด', value:'front'}, {label:'แทรกหลังหน้าปัจจุบัน', value:'after'},
     {label:'ต่อท้ายไฟล์', value:'end', primary:true}, {label:'ยกเลิก', value:null, link:true}]);
   if(!where) return;
-  if(src.file) insertFileAt(src.file, where); else insertFromTab(src.tab, where);
+  if(src.files) await insertFilesAt(src.files, where); else insertFromTab(src.tab, where);
 }
-async function insertFileAt(file, where){
+async function insertFilesAt(files, where){
+  const t=activeTab, into=docs, list=[];
   try{
     toast('กำลังเพิ่มไฟล์…');
-    const list = await parsePdf(file);
-    placePages(list, where);
+    for(const f of files) list.push(...await parsePdf(f, into));
+    placePages(list, where, t);
   }catch(err){
     if(err?.cancelled){ toast('ยกเลิกการเพิ่มไฟล์'); return; }
     console.error(err);
     toast('เพิ่มไฟล์ไม่สำเร็จ — ไฟล์อาจเสียหาย');
   }
 }
+/* a copy of a page for another tab: shares the source file, no second copy of its bytes */
+function copyPage(p, into){
+  if(!into.includes(p.src)) into.push(p.src);
+  return {src:p.src, srcIndex:p.srcIndex, intrinsic:p.intrinsic, rot:p.rot, baseW:p.baseW, baseH:p.baseH,
+          annots:JSON.parse(JSON.stringify(p.annots)), undo:[]};
+}
+/* pages exactly as they are now — long jobs (save, print, export) work on this, whatever is edited or opened meanwhile */
+const frozen=list=>list.map(p=>({...p, annots:JSON.parse(JSON.stringify(p.annots))}));
 function insertFromTab(src, where){
   const take = src.selected.size ? src.pages.filter(p=>src.selected.has(p)) : src.pages;
-  const list = take.map(p=>{
-    const d=src.docs[p.doc]; let di=docs.indexOf(d);
-    if(di<0){ docs.push(d); di=docs.length-1; }      // share the source file, no second copy
-    return {doc:di, srcIndex:p.srcIndex, intrinsic:p.intrinsic, rot:p.rot, baseW:p.baseW, baseH:p.baseH,
-            annots:JSON.parse(JSON.stringify(p.annots)), undo:[]};
-  });
-  placePages(list, where);
+  placePages(take.map(p=>copyPage(p,docs)), where);
 }
-function placePages(list, where){
-  const at = typeof where==='number' ? where : where==='front' ? 0 : where==='after' ? current+1 : pages.length;
+function placePages(list, where, t=activeTab){
+  if(!tabs.includes(t)){                             // its tab was closed while the pages were being read
+    for(const d of new Set(list.map(p=>p.src))) if(!tabs.some(o=>o.docs.includes(d))) try{ d.pdf.destroy(); }catch(e){}
+    toast('แท็บปลายทางถูกปิดไปแล้ว — ไม่ได้แทรกหน้า'); return;
+  }
+  const front=t===activeTab, P=front?pages:t.pages, cur=front?current:t.current;
+  const at={front:0, before:cur, after:cur+1, end:P.length}[where] ?? P.length;
+  if(!front){                                       // that tab is in the background: it rebuilds when shown again
+    t.undoLog.push({t:'pg', pages:[...P], current:cur}); t.redoLog.length=0;
+    P.splice(at, 0, ...list); t.selected.clear(); t.current=at; t.stale=true;
+    t.dirty=true; t.rev=(t.rev||0)+1; renderTabs();
+    toast(`เพิ่มแล้ว ${list.length} หน้า ในแท็บ "${t.name}"`); return;
+  }
   snapPages();
   pages.splice(at, 0, ...list);
   selected.clear();
@@ -1283,9 +1317,7 @@ async function insertBlank(where){
   if(!pages.length) return newBlankFile();
   const o=await blankDialog('insert', where); if(!o) return;
   try{
-    const list=await blankPages(o, docs);
-    const at={front:0, before:current, after:current+1, end:pages.length}[o.where];
-    placePages(list, at);
+    const t=activeTab; placePages(await blankPages(o, docs), o.where, t);
   }catch(err){ console.error(err); toast('สร้างหน้าเปล่าไม่สำเร็จ'); }
 }
 async function newBlankFile(){
@@ -1551,7 +1583,7 @@ async function imagesFlow(files, mode, where, opt={}){
     const o=await imageDialog(ok, mode, where, opt); imagesBusy=false;   // only one dialog at a time; building may overlap
     if(!o) return;
     if(o.dest==='place') return placeImagesOnPage(ok.map(x=>x.file), null, o.q);
-    const file=await buildImagePdf(ok, o);
+    const home=activeTab, into=docs, file=await buildImagePdf(ok, o);
     if(o.dest==='new'){
       const nm = ok.length===1 ? stripPdf(ok[0].file.name.replace(/\.[^.]+$/,''))+'.pdf' : `รูปภาพ-${++untitledSeq}.pdf`;
       const t=newTab(nm, null); t.untitled=true;
@@ -1559,8 +1591,7 @@ async function imagesFlow(files, mode, where, opt={}){
       tabs.push(t); await activateTab(t, true);
       toast(`สร้างไฟล์จากรูปแล้ว · ${t.pages.length} หน้า — กด Ctrl+S เพื่อบันทึก`);
     } else {
-      const list=await parsePdf(file, docs);
-      placePages(list, {front:0, before:current, after:current+1, end:pages.length}[o.where]);
+      placePages(await parsePdf(file, into), o.where, home);
     }
   }catch(err){ console.error(err); toast('ใส่รูปไม่สำเร็จ'); }
   finally{ imagesBusy=false; }
@@ -1752,8 +1783,8 @@ async function openHandle(h){
     await openDocument(await h.getFile(), h); return true;
   }catch(err){
     console.error(err);
-    toast(`เปิด "${h.name}" ไม่ได้ — ไฟล์อาจถูกย้ายหรือลบไปแล้ว`);
-    const list=(await getRecent()).filter(r=>r.handle!==h); await idb.set('recent',list); renderStart();
+    toast(err?.name==='NotFoundError'?`ไม่พบ "${h.name}" แล้ว — ไฟล์ถูกย้ายหรือลบ`:`เปิด "${h.name}" ไม่ได้ — ไดรฟ์อาจไม่ได้เชื่อมต่ออยู่`);
+    if(err?.name==='NotFoundError') await forgetRecent(h);         // really gone (a network drive that is away stays in the list)
     return false;
   }
 }
@@ -1815,50 +1846,58 @@ async function pickSaveTarget(suggested, near){
 function downloadBytes(bytes, name){
   downloadBlob(new Blob([bytes],{type:'application/pdf'}), name);
 }
-/* new file (Save As / selected pages / compressed): returns false when cancelled */
-async function saveBytesAs(bytes, suggested){
+/* new file (selected pages / flattened / compressed…): returns false when cancelled. near = the file it comes from */
+async function saveBytesAs(bytes, suggested, near){
   if(!canFS){ downloadBytes(bytes, suggested); return {name:suggested}; }
-  const h=await pickSaveTarget(suggested, activeTab?.handle);
+  const h=await pickSaveTarget(suggested, near);
   if(!h) return false;
   await writeHandle(h, bytes);
   addRecent(h);
   return h;
 }
+function saveUI(){                                  // the button belongs to the tab in front
+  const b=$('btnSave'), on=!!activeTab?.saving; b.disabled=!activeTab||on;
+  b.querySelector('.lbl').textContent=on?'กำลังบันทึก…':'บันทึก';
+}
 /* Save (Ctrl+S): overwrite the file this tab came from; Save As or no file → pick a place */
 async function saveDoc({as=false}={}){
   const t=activeTab; if(!t||!pages.length) return false;
-  if(txtIn.style.display==='block') commitText();
-  if(fieldEd) commitField();
-  if(!await crossGuard(t)) return false;
-  const btn=$('btnSave'), old=btn.innerHTML;
-  btn.disabled=true; btn.querySelector('.lbl')&&(btn.querySelector('.lbl').textContent='กำลังบันทึก…');
+  if(t.saving){ toast('กำลังบันทึกไฟล์นี้อยู่ — รอสักครู่'); return false; }
+  commitOpen();
+  const list=pages, name=baseName;                  // this tab's, whichever tab is in front later
+  t.saving=true;
   try{
-    const bytes=await buildPdf(pages);
-    if(!canFS){ downloadBytes(bytes, `${baseName}${as?'-save_as':t.untitled?'':'-edited'}.pdf`); return savedOk(t,'บันทึกไฟล์แล้ว ✓ (อยู่ในโฟลเดอร์ดาวน์โหลด)'); }
+    if(!await crossGuard(t,'save',list)) return false;
+    saveUI();
+    const rev=t.rev||0, opt={}, bytes=await buildPdf(list,opt);
+    let note=opt.lost?` — แต่มีมาร์กอัป ${opt.lost} ชิ้นเขียนลงไฟล์ไม่สำเร็จ`:'';
+    const ok=msg=>{ t.dirty=(t.rev||0)!==rev||!!opt.lost; renderTabs(); toast(msg+note+(t.dirty&&!opt.lost?' · มีการแก้ไขหลังกดบันทึก กดบันทึกอีกครั้ง':'')); return true; };
+    if(!canFS){ downloadBytes(bytes, `${name}${as?'-save_as':t.untitled?'':'-edited'}.pdf`); return ok('บันทึกไฟล์แล้ว ✓ (อยู่ในโฟลเดอร์ดาวน์โหลด)'); }
     if(!as && t.handle){
       if(await canWrite(t.handle)){
-        try{
-          if(backupOn && !t.backedUp){ await backupOriginal(t.handle); t.backedUp=true; }
-          await writeHandle(t.handle, bytes);
-          return savedOk(t,'บันทึกแล้ว ✓');
-        }catch(err){ console.error(err); toast('บันทึกทับไม่ได้ (ไฟล์อาจเปิดอยู่ในโปรแกรมอื่น) — เลือกที่บันทึกใหม่'); }
+        if(backupOn && !t.backedUp){                 // a backup that cannot be kept must not stop the save itself
+          try{ await backupOriginal(t.handle); }
+          catch(err){ console.error('backup',err); note+=' (เก็บสำรองไฟล์เดิมไม่ได้ — พื้นที่ในเบราว์เซอร์อาจเต็ม)'; }
+          t.backedUp=true;
+        }
+        try{ await writeHandle(t.handle, bytes); return ok('บันทึกแล้ว ✓'); }
+        catch(err){ console.error(err); toast('บันทึกทับไม่ได้ (ไฟล์อาจเปิดอยู่ในโปรแกรมอื่น) — เลือกที่บันทึกใหม่'); }
       } else toast('ไม่ได้รับอนุญาตให้บันทึกทับ — เลือกที่บันทึกใหม่');
     }
-    const h=await pickSaveTarget(`${baseName}${(as||t.handle)?'-save_as':''}.pdf`, t.handle);
+    const h=await pickSaveTarget(`${name}${(as||t.handle)?'-save_as':''}.pdf`, t.handle);
     if(!h) return false;
     await writeHandle(h, bytes);
     t.handle=h; t.name=h.name; t.backedUp=true; t.untitled=false;       // the tab now stands for the new file
-    baseName=t.baseName=stripPdf(h.name);
-    $('fname').textContent=t.name; document.title=`${t.name} — WY Pdf Box`;
+    t.baseName=stripPdf(h.name);
+    if(t===activeTab){ baseName=t.baseName; $('fname').textContent=t.name; document.title=`${t.name} — WY Pdf Box`; }
     addRecent(h); saveSession();
-    return savedOk(t,`บันทึกเป็น "${h.name}" แล้ว ✓`);
+    return ok(`บันทึกเป็น "${h.name}" แล้ว ✓`);
   }catch(err){
     console.error(err);
     toast('บันทึกไม่สำเร็จ — ไฟล์นี้อาจไม่รองรับ');
     return false;
-  }finally{ btn.disabled=false; btn.innerHTML=old; }
+  }finally{ t.saving=false; saveUI(); }
 }
-function savedOk(t,msg){ t.dirty=false; renderTabs(); toast(msg); return true; }
 
 /* backups of the file as it was before the first overwrite, kept in the app's private storage */
 const BK_DAYS=7, BK_MAX=20;
@@ -1894,6 +1933,7 @@ async function showBackups(){
 }
 
 /* ---------------- thumbnails ---------------- */
+const DRAG_PAGE='application/x-wy-page';
 function rebuildThumbs(){
   thumbList.innerHTML='';
   pages.forEach((p,i)=>{
@@ -1924,13 +1964,13 @@ function rebuildThumbs(){
       if(window.innerWidth<=820) closeThumbs(); };
 
     /* drag reorder (desktop) */
-    el.addEventListener('dragstart',e=>{e.dataTransfer.setData('text/plain',i); e.dataTransfer.effectAllowed='move';});
+    el.addEventListener('dragstart',e=>{e.dataTransfer.setData(DRAG_PAGE,i); e.dataTransfer.effectAllowed='move';});
     el.addEventListener('dragover',e=>{e.preventDefault(); el.classList.add('dragover');});
     el.addEventListener('dragleave',()=>el.classList.remove('dragover'));
     el.addEventListener('drop',e=>{
       e.preventDefault(); el.classList.remove('dragover');
-      const from=+e.dataTransfer.getData('text/plain');
-      if(!Number.isNaN(from)&&from!==i) movePage(from,i);
+      const from=e.dataTransfer.getData(DRAG_PAGE);      // empty for files: those go on to the window's drop handler
+      if(from!==''&&+from!==i) movePage(+from,i);
     });
 
     thumbList.appendChild(el);
@@ -1962,13 +2002,13 @@ function refreshSelInfo(){
 }
 /* render parameters for a page: files saved by this app hide their own markup layer (it is drawn from the
    editable copy instead, see restoreMarks) */
-function occOf(p){ const d=docs[p.doc]; return d&&d.occ?{optionalContentConfigPromise:Promise.resolve(d.occ)}:{}; }
+function occOf(p){ const d=p.src; return d.occ?{optionalContentConfigPromise:Promise.resolve(d.occ)}:{}; }
 async function marksReady(list){ await fontsFor(list); await Promise.all(list.map(p=>annEntry(p)?.promise)); }
 async function renderThumb(p,cv){
   const seq=cv._seq=(cv._seq||0)+1;                  // a newer render of this thumbnail wins
   const off=document.createElement('canvas');
   try{
-    const page=await docs[p.doc].pdf.getPage(p.srcIndex+1);
+    const page=await p.src.pdf.getPage(p.srcIndex+1);
     const vp1=page.getViewport({scale:1, rotation:totalRot(p)});
     const W=Math.round((cv.clientWidth||134)*pixRatio()), H=Math.max(1,Math.round(W*vp1.height/vp1.width)), scale=W*2/vp1.width;
     const vp=page.getViewport({scale, rotation:totalRot(p)});
@@ -2123,7 +2163,9 @@ function fitZoom(){
 async function showPage(i){
   if(!pages.length) return;
   // everything up to the first await runs at once, so callers can scroll right after
-  current=Math.max(0,Math.min(i,pages.length-1));
+  i=Math.max(0,Math.min(i,pages.length-1));
+  if(txtIn.style.display==='block'&&pages[i]!==txtPage) commitText();
+  current=i;
   const p=pages[current], seq=++renderSeq;
   if(fitMode) zoom=fitZoom();
   showZoom();
@@ -2133,7 +2175,7 @@ async function showPage(i){
   setCssSize(d); redrawOverlay();
   updatePager(); refreshThumbClasses();
 
-  const page=await docs[p.doc].pdf.getPage(p.srcIndex+1);
+  const page=await p.src.pdf.getPage(p.srcIndex+1);
   if(seq!==renderSeq) return;
   // huge drawings at high zoom are capped to what a canvas can hold (stretched slightly instead of going blank)
   const big=(navigator.deviceMemory||4)>=8;
@@ -2195,7 +2237,7 @@ let sharpT=0;
 function sharpenOverlay(){
   const p=pages[current]; if(!p) return;
   if(drawing){ sharpT=setTimeout(sharpenOverlay,150); return; }
-  if(curSS<=1||!ovCv.width||!(p.annots.length||docs[p.doc]?.formVals?.size)) return;
+  if(curSS<=1||!ovCv.width||!(p.annots.length||p.src.formVals?.size)) return;
   const W=ovCv.width, H=ovCv.height, hw=Math.round(W*curSS), hh=Math.round(H*curSS);
   const a=document.createElement('canvas'), b=document.createElement('canvas');
   a.width=b.width=hw; a.height=b.height=hh;
@@ -2262,7 +2304,7 @@ async function renderSlot(i){
   const pl=renderPlan(d, 8000, 12e6, 24e6);
   const off=document.createElement('canvas');
   try{
-    const page=await docs[p.doc].pdf.getPage(p.srcIndex+1);
+    const page=await p.src.pdf.getPage(p.srcIndex+1);
     off.width=Math.round(pl.W*pl.ss); off.height=Math.round(pl.H*pl.ss);
     const k=off.width/d.w, vp=page.getViewport({scale:k, rotation:totalRot(p)});
     await page.render({canvasContext:off.getContext('2d'), viewport:vp, ...occOf(p)}).promise;
@@ -2739,7 +2781,7 @@ function startSelect(e,p,pos){
     selectSet(cur); redrawOverlay(); return false;
   }
   if(!hit){
-    if(selText||selImg||selShape||selMulti){ selText=null; selImg=null; selShape=null; selMulti=null; redrawOverlay(); }
+    if(selectedList().length){ selectSet([]); redrawOverlay(); }
     const L=pageTextSync(p), u=L?unitAt(L,pos):-1;
     if(u>=0) return startTextSel(e,p,pos,L,u);       // on the page's own text: select it
     if(textSel){ textSel=null; redrawOverlay(); }
@@ -2802,7 +2844,7 @@ function turnImg(step){
 let nudgeT=0;
 function nudgeSel(code, n){
   const a=selImg||selText||selShape, p=pages[current]; if(!a||!p) return;
-  if(performance.now()-nudgeT>800) pushUndo(p);              // a burst of arrow presses = one undo step
+  if(performance.now()-nudgeT>800) pushUndo(p); else markDirty();     // a burst of arrow presses = one undo step
   nudgeT=performance.now();
   const d={ArrowLeft:[-1,0],ArrowRight:[1,0],ArrowUp:[0,-1],ArrowDown:[0,1]}[code];
   moveFrom(a,geomOf(a),d[0]*n,d[1]*n); redrawOverlay();
@@ -2923,7 +2965,7 @@ function ungroupSel(){
 }
 function nudgeMulti(code,n){
   const p=pages[current], l=liveMulti(); if(!l) return;
-  if(performance.now()-nudgeT>800) pushUndo(p);
+  if(performance.now()-nudgeT>800) pushUndo(p); else markDirty();
   nudgeT=performance.now();
   const d={ArrowLeft:[-1,0],ArrowRight:[1,0],ArrowUp:[0,-1],ArrowDown:[0,1]}[code];
   l.forEach(a=>moveFrom(a,geomOf(a),d[0]*n,d[1]*n)); redrawOverlay();
@@ -2932,7 +2974,7 @@ function nudgeMulti(code,n){
 function applyMultiStyle(ch){
   const p=pages[current], l=liveMulti(); if(!l) return false;
   const now=performance.now(), k=Object.keys(ch).join();
-  if(styleUndo.a!==l[0]||styleUndo.k!==k||now-styleUndo.t>900) pushUndo(p);
+  if(styleUndo.a!==l[0]||styleUndo.k!==k||now-styleUndo.t>900) pushUndo(p); else markDirty();
   styleUndo={a:l[0],k,t:now,h:styleUndo.h};
   for(const a of l) if(a.type!=='img'&&'color' in ch) a.color=ch.color;
   redrawOverlay(); clearTimeout(styleUndo.h); styleUndo.h=setTimeout(()=>refreshThumbCanvas(current),300);
@@ -2960,8 +3002,8 @@ async function placeImagesOnPage(files, at=null, q='orig'){
       const a={type:'img', id, x:Math.max(0,Math.min(d.w-w,c.x-w/2+off)), y:Math.max(0,Math.min(d.h-h,c.y-h/2+off)), w, h, rot:0};
       p.annots.push(a); last=a;
     });
-    setTool('select'); selText=null; selImg=last;
-    redrawOverlay(); refreshThumbCanvas(current);
+    if(pages[current]===p){ setTool('select'); selectSet([last]); redrawOverlay(); }
+    refreshThumbCanvas(pages.indexOf(p));
     toast(list.length>1?`แปะรูปแล้ว ${list.length} รูป`:'แปะรูปแล้ว — ลากย้าย, ลากมุมเพื่อย่อขยาย, ✕ เพื่อลบ');
   }catch(err){ console.error(err); toast('แปะรูปไม่สำเร็จ'); }
 }
@@ -2996,7 +3038,7 @@ const segW=('Segmenter' in Intl)?new Intl.Segmenter('th',{granularity:'word'}):n
 const graphemes=s=>segG?[...segG.segment(s)].map(x=>x.segment):[...s];
 const mctxT=document.createElement('canvas').getContext('2d');
 function textEntry(p){
-  const d=docs[p.doc]; if(!d) return null;
+  const d=p.src;
   let m=textCache.get(d); if(!m){ m=new Map(); textCache.set(d,m); }
   let en=m.get(p.srcIndex);
   if(!en){
@@ -3118,7 +3160,7 @@ async function selectAllText(){
   const L=await pageText(p);
   if(!L||!L.units.length){ toast('หน้านี้ไม่มีตัวหนังสือให้เลือก — อาจเป็นภาพสแกนหรือแบบที่ตัวหนังสือถูกแปลงเป็นเส้น'); return; }
   if(tool!=='select') setTool('select');
-  selText=null; selImg=null; textSel={p, a:0, b:L.units.length}; redrawOverlay();
+  selectSet([]); textSel={p, a:0, b:L.units.length}; redrawOverlay();
   toast('เลือกข้อความทั้งหน้าแล้ว — กด Ctrl+C เพื่อคัดลอก');
 }
 /* click / double-click (word) / triple-click (line) — counted by hand, the pointer events don't */
@@ -3298,7 +3340,7 @@ $('findCase').onclick=()=>{ findState.cs=!findState.cs; $('findCase').classList.
    field on screen and in pictures of the page, and go into the fields themselves when saving.          */
 const annCache=new WeakMap();                           // doc -> Map(srcIndex -> entry)
 function annEntry(p){
-  const d=docs[p.doc]; if(!d) return null;
+  const d=p.src;
   let m=annCache.get(d); if(!m){ m=new Map(); annCache.set(d,m); }
   let en=m.get(p.srcIndex);
   if(!en){
@@ -3306,7 +3348,7 @@ function annEntry(p){
     en.promise=d.pdf.getPage(p.srcIndex+1).then(async pg=>{ en.page=pg; en.list=await pg.getAnnotations({intent:'display'}); en.ready=true; return en; })
       .catch(err=>{ console.error(err); en.list=[]; en.ready=true; return en; });
     m.set(p.srcIndex,en);
-    en.promise.then(()=>{ if(en.list.some(a=>a.subtype==='Widget')&&pages[current]===p) redrawOverlay(); });
+    en.promise.then(()=>{ const q=pages[current]; if(q&&q.src===d&&q.srcIndex===p.srcIndex&&en.list.some(a=>a.subtype==='Widget')) redrawOverlay(); });
   }
   return en;
 }
@@ -3393,7 +3435,7 @@ function drawFieldValue(ctx,f,val,box){
   ctx.restore();
 }
 function drawFormVals(ctx,p){
-  const d=docs[p.doc]; if(!d||!d.formVals||!d.formVals.size) return;
+  const d=p.src; if(!d.formVals?.size) return;
   const L=annLayout(p); if(!L) return;
   for(const f of L.fields){
     if(!d.formVals.has(f.name)) continue;
@@ -3410,7 +3452,7 @@ function drawFieldTint(ctx,p){                          // fillable fields show 
   ctx.restore();
 }
 function activateField(p,f){
-  const d=docs[p.doc];
+  const d=p.src;
   if(f.type==='check'){ setFieldValue(d,f.name,!fieldVal(d,f)); return; }
   if(f.type==='radio'){ if(fieldVal(d,f)!==f.on) setFieldValue(d,f.name,f.on); return; }
   openFieldEditor(p,f);
@@ -3424,7 +3466,7 @@ function positionField(el,f){
 }
 function openFieldEditor(p,f){
   if(fieldEd) commitField();
-  const d=docs[p.doc], val=fieldVal(d,f);
+  const d=p.src, val=fieldVal(d,f);
   let el;
   if(f.type==='choice'){
     el=document.createElement('select');
@@ -3467,16 +3509,16 @@ function setFieldValue(d,name,v){
   formChanged(d,name);
 }
 function formChanged(d,name){
-  pages.forEach((q,i)=>{ if(docs[q.doc]!==d) return; const L=annLayout(q); if(L&&L.fields.some(f=>f.name===name)) refreshThumbCanvas(i); });
+  pages.forEach((q,i)=>{ if(q.src!==d) return; const L=annLayout(q); if(L&&L.fields.some(f=>f.name===name)) refreshThumbCanvas(i); });
   redrawOverlay();
 }
-async function destToPage(di,dest){
-  const d=docs[di]; if(!d||dest==null) return -1;
+async function destToPage(d,dest){                    // -> index of the page a link / bookmark of source file d points at
+  if(dest==null) return -1;
   try{
     const arr=typeof dest==='string'?await d.pdf.getDestination(dest):dest;
     if(!Array.isArray(arr)) return -1;
     const ref=arr[0], idx=ref&&typeof ref==='object'?await d.pdf.getPageIndex(ref):Number.isInteger(ref)?ref:-1;
-    return idx<0?-1:pages.findIndex(q=>q.doc===di&&q.srcIndex===idx);
+    return idx<0?-1:pages.findIndex(q=>q.src===d&&q.srcIndex===idx);
   }catch(e){ return -1; }
 }
 async function followLink(p,l){
@@ -3484,7 +3526,7 @@ async function followLink(p,l){
     const ok=await ask('เปิดลิงก์ภายนอก?', l.url, [{label:'เปิดลิงก์', value:true, primary:true},{label:'ยกเลิก', value:null, link:true}]);
     if(ok) window.open(l.url,'_blank','noopener'); return;
   }
-  if(l.dest!=null){ const k=await destToPage(p.doc,l.dest); if(k>=0) goToPage(k); else toast('หน้าปลายทางของลิงก์นี้ไม่ได้อยู่ในไฟล์ที่เปิดอยู่'); return; }
+  if(l.dest!=null){ const k=await destToPage(p.src,l.dest); if(k>=0) goToPage(k); else toast('หน้าปลายทางของลิงก์นี้ไม่ได้อยู่ในไฟล์ที่เปิดอยู่'); return; }
   const go={NextPage:current+1, PrevPage:current-1, FirstPage:0, LastPage:pages.length-1}[l.action];
   if(go!=null) goToPage(go);
 }
@@ -3503,19 +3545,18 @@ async function renderOutline(){
   const box=$('outlinePanel'); if(sideMode!=='outline') return;
   const seq=++outlineSeq;
   if(!activeTab){ box.innerHTML='<div class="olEmpty">เปิดไฟล์ก่อน</div>'; return; }
-  const used=[...new Set(pages.map(p=>p.doc))], trees=[];
-  for(const di of used){
-    const d=docs[di]; if(!d) continue;
+  const trees=[];
+  for(const d of new Set(pages.map(p=>p.src))){
     if(d.outline===undefined){ try{ d.outline=(await d.pdf.getOutline())||[]; }catch(e){ d.outline=[]; } }
-    if(d.outline.length) trees.push(di);
+    if(d.outline.length) trees.push(d);
   }
   if(seq!==outlineSeq) return;
   box.replaceChildren();
   if(!trees.length){ box.innerHTML='<div class="olEmpty">ไฟล์นี้ไม่มีสารบัญ (Bookmarks)<br>สารบัญมาจากโปรแกรมที่สร้าง PDF เช่น Word, AutoCAD, Revit</div>'; return; }
-  for(const di of trees) box.appendChild(outlineNodes(docs[di].outline,di,0));
+  for(const d of trees) box.appendChild(outlineNodes(d.outline,d,0));
   markOutline();
 }
-function outlineNodes(items,di,depth){
+function outlineNodes(items,d,depth){
   const box=document.createElement('div');
   for(const it of items){
     const row=document.createElement('div'); row.className='olItem';
@@ -3524,7 +3565,7 @@ function outlineNodes(items,di,depth){
     if(it.bold) lbl.style.fontWeight='700'; if(it.italic) lbl.style.fontStyle='italic';
     row.append(tog,lbl); box.appendChild(row);
     if(it.items&&it.items.length){
-      const kids=outlineNodes(it.items,di,depth+1); kids.className='olKids';
+      const kids=outlineNodes(it.items,d,depth+1); kids.className='olKids';
       kids.hidden=!(it.count>0||depth===0&&items.length<4);
       tog.innerHTML=CHEV; tog.classList.toggle('open',!kids.hidden);
       tog.onclick=()=>{ kids.hidden=!kids.hidden; tog.classList.toggle('open',!kids.hidden); };
@@ -3532,11 +3573,11 @@ function outlineNodes(items,di,depth){
     } else tog.style.visibility='hidden';
     lbl.onclick=async()=>{
       if(it.url) return followLink(null,{url:it.url});
-      const k=await destToPage(di,it.dest);
+      const k=await destToPage(d,it.dest);
       if(k>=0){ goToPage(k); if(innerWidth<=820) closeThumbs(); }
       else toast('หน้านี้ไม่ได้อยู่ในไฟล์ที่เปิดอยู่ (อาจถูกลบไปแล้ว)');
     };
-    if(!it.url&&it.dest!=null) destToPage(di,it.dest).then(k=>{ row.dataset.k=k; if(k<0) lbl.classList.add('off'); else markOutline(); });
+    if(!it.url&&it.dest!=null) destToPage(d,it.dest).then(k=>{ row.dataset.k=k; if(k<0) lbl.classList.add('off'); else markOutline(); });
   }
   return box;
 }
@@ -3686,7 +3727,7 @@ function startPinch(){
 }
 
 viewerEl.addEventListener('pointerdown',e=>{
-  if(!pages.length||e.target===txtIn||!stage.contains(e.target)) return;
+  if(!pages.length||e.target===txtIn||fieldEd?.el===e.target||!stage.contains(e.target)) return;
   if(txtIn.style.display==='block'){ commitText(); e.preventDefault(); return; }
   if(fieldEd){ commitField(); }
   if(e.pointerType==='pen') penSeen=true;
@@ -3973,7 +4014,7 @@ function placeAt(p,pos){
   const more=pl.after?pl.after(p,a)||[]:[];
   setTool('select');
   if(more.length){ const g=newGid(); a.g=g; for(const x of more){ x.g=g; p.annots.push(x); } selectSet([a,...more]); }
-  else { selImg=a; selText=null; selShape=null; }
+  else selectSet([a]);
   redrawOverlay(); refreshThumbCanvas(current);
   toast(pl.done||'วางแล้ว — ลากย้าย, ลากมุมเพื่อย่อขยาย, ✕ เพื่อลบ');
 }
@@ -4001,7 +4042,7 @@ function hoverPan(e){
 }
 
 /* text tool: new text, or edit placed text (its style travels in inStyle while the box is open) */
-let txtPos=null, editingText=null, inStyle=null;
+let txtPos=null, editingText=null, inStyle=null, txtPage=null;
 function curTextStyle(){ return {size:sizes.text, color, font:textFont, bold:textBold, rot:textRot, bg:textBg}; }
 function styleInput(){
   if(!inStyle||!txtPos) return;
@@ -4014,7 +4055,7 @@ function styleInput(){
   txtIn.style.transform=r?`rotate(${r}deg)`:'';
 }
 function openTextInput(pos, a=null){
-  txtPos={x:pos.x,y:pos.y}; editingText=a;
+  txtPos={x:pos.x,y:pos.y}; editingText=a; txtPage=pages[current];
   inStyle=a ? {size:a.size, color:a.color, font:a.font||'sys', bold:!!a.bold, rot:a.rot||0, bg:a.bg||null} : curTextStyle();
   if(a){ hiddenText.add(a); selText=a; redrawOverlay(); }
   loadFont(inStyle).then(styleInput);
@@ -4029,8 +4070,8 @@ function closeInput(){ txtIn.style.display='none'; if(editingText) hiddenText.de
 function commitText(){
   if(txtIn.style.display!=='block') return;
   const v=txtIn.value.trim(), a=editingText, st=inStyle, pos=txtPos;
-  closeInput(); editingText=null; txtPos=null; inStyle=null;
-  const p=pages[current];
+  const p=txtPage||pages[current], here=p===pages[current];
+  closeInput(); editingText=null; txtPos=null; inStyle=null; txtPage=null;
   if(a){
     const same = v===a.text && st.size===a.size && st.color===a.color && st.font===(a.font||'sys') && st.bold===!!a.bold && st.rot===(a.rot||0) && (st.bg||null)===(a.bg||null);
     if(!same){
@@ -4042,11 +4083,11 @@ function commitText(){
     pushUndo(p);
     const t={type:'text',x:pos.x,y:pos.y,size:st.size,color:st.color,font:st.font,bold:st.bold,text:v};
     if(st.rot) t.rot=st.rot; if(st.bg) t.bg=st.bg;
-    p.annots.push(t); selText=t;
+    p.annots.push(t); if(here) selText=t;
   }
-  redrawOverlay(); refreshThumbCanvas(current); updateTextUI();
+  redrawOverlay(); refreshThumbCanvas(pages.indexOf(p)); updateTextUI();
 }
-function cancelText(){ closeInput(); editingText=null; txtPos=null; inStyle=null; redrawOverlay(); updateTextUI(); }
+function cancelText(){ closeInput(); editingText=null; txtPos=null; inStyle=null; txtPage=null; redrawOverlay(); updateTextUI(); }
 function deleteSelText(){
   const p=pages[current]; if(!selText||!p) return;
   pushUndo(p); p.annots=p.annots.filter(x=>x!==selText); selText=null;
@@ -4060,7 +4101,7 @@ function turnText(step, abs=null){
   if(selText&&(tool==='text'||tool==='select')&&pages[current]?.annots.includes(selText)){
     const p=pages[current], now=performance.now();
     const nudge=abs==null&&Math.abs(step)<90;       // held [ ] nudges merge into one undo step; 90° turns and resets don't
-    if(!nudge||styleUndo.a!==selText||styleUndo.k!=='rot'||now-styleUndo.t>900) pushUndo(p);
+    if(!nudge||styleUndo.a!==selText||styleUndo.k!=='rot'||now-styleUndo.t>900) pushUndo(p); else markDirty();
     styleUndo={a:selText,k:'rot',t:now,h:styleUndo.h};
     setTextRot(selText,turn(selText.rot)); textRot=selText.rot||0; redrawOverlay();
     clearTimeout(styleUndo.h); styleUndo.h=setTimeout(()=>refreshThumbCanvas(current),300);
@@ -4070,10 +4111,10 @@ function turnText(step, abs=null){
 /* a style change goes to the open text box, else to the selected text (undoable) */
 function applyTextStyle(ch){
   if(txtIn.style.display==='block'&&inStyle){ Object.assign(inStyle,ch); loadFont(inStyle).then(styleInput); styleInput(); return; }
-  if(selText&&tool==='text'){
+  if(textInHand()){
     const p=pages[current], now=performance.now();
     const k=Object.keys(ch).join();                 // repeated changes of one property (a slider drag) = one undo step
-    if(styleUndo.a!==selText||styleUndo.k!==k||now-styleUndo.t>900) pushUndo(p);
+    if(styleUndo.a!==selText||styleUndo.k!==k||now-styleUndo.t>900) pushUndo(p); else markDirty();
     styleUndo={a:selText,k,t:now,h:styleUndo.h};
     Object.assign(selText,ch);
     loadFont(selText).then(redrawOverlay); redrawOverlay();
@@ -4100,7 +4141,7 @@ function restorePages(h, toast_){
   toast(`${toast_} · ${pages.length} หน้า`);
 }
 function undo(){
-  if(txtIn.style.display==='block') txtIn.blur();
+  if(txtIn.style.display==='block') commitText();
   if(fieldEd) commitField();
   if(polyDraft){ finishPoly(true); return; }
   while(undoLog.length){
@@ -4121,7 +4162,7 @@ function undo(){
   toast('ไม่มีอะไรให้ย้อนกลับ');
 }
 function redo(){
-  if(txtIn.style.display==='block') txtIn.blur();
+  if(txtIn.style.display==='block') commitText();
   if(fieldEd) commitField();
   while(redoLog.length){
     const h=redoLog.pop();
@@ -4145,7 +4186,7 @@ $('btnRedo').onclick=redo;
 /* ---------------- tools UI ---------------- */
 const toolBtns=[...document.querySelectorAll('#toolGroup .tbtn')];
 function setTool(t){
-  if(txtIn.style.display==='block') txtIn.blur();
+  if(txtIn.style.display==='block') commitText();
   if(polyDraft&&t!=='shape') finishPoly();
   if(placing||crossArm){ placing=null; crossArm=null; redrawOverlay(); }
   tool=t;
@@ -4224,11 +4265,11 @@ function colorItems(cur,pick,at){
 /* line size: one slider, a separate remembered size per tool */
 const sizeRange=$('sizeRange');
 const shapeInHand=()=>(tool==='select'||tool==='shape')&&selShape&&pages[current]?.annots.includes(selShape)?selShape:null;
-function sizeKey(){ if(shapeInHand()) return 'shape'; const t=tool==='pan'?lastDrawTool:tool; return SIZE_RANGE[t]?t:null; }
+function sizeKey(){ if(shapeInHand()) return 'shape'; if(tool==='select'&&textInHand()) return 'text'; const t=tool==='pan'?lastDrawTool:tool; return SIZE_RANGE[t]?t:null; }
 function applyShapeStyle(ch){
   const p=pages[current], a=shapeInHand(); if(!a) return false;
   const now=performance.now(), k=Object.keys(ch).join();
-  if(styleUndo.a!==a||styleUndo.k!==k||now-styleUndo.t>900) pushUndo(p);
+  if(styleUndo.a!==a||styleUndo.k!==k||now-styleUndo.t>900) pushUndo(p); else markDirty();
   styleUndo={a,k,t:now,h:styleUndo.h};
   Object.assign(a,ch); if(!a.fill) delete a.fill; if(!a.fillColor) delete a.fillColor;
   redrawOverlay();
@@ -4250,15 +4291,15 @@ function updateSizeUI(){
 sizeRange.addEventListener('input',()=>{
   const k=sizeKey(); if(!k) return;
   if(k==='shape'&&shapeInHand()){ applyShapeStyle({width:+sizeRange.value}); if(tool==='shape') sizes.shape=+sizeRange.value; updateSizeUI(); saveSettings(); return; }
-  sizes[k]=+sizeRange.value;
-  if(k==='text') applyTextStyle({size:sizes.text});
+  if(k==='text') applyTextStyle({size:+sizeRange.value});
+  if(tool!=='select') sizes[k]=+sizeRange.value;           // changing one picked object is not a new default
   updateSizeUI(); saveSettings();
 });
 
 /* font + bold (shown with the text tool); they reflect the text being typed or selected */
 const fontSel=$('fontSel');
 Object.entries(FONTS).forEach(([k,f])=>{ const o=document.createElement('option'); o.value=k; o.textContent=f.label; fontSel.appendChild(o); });
-function textInHand(){ return (txtIn.style.display==='block'&&inStyle) || (tool==='text'&&selText) || null; }
+function textInHand(){ return (txtIn.style.display==='block'&&inStyle) || ((tool==='text'||tool==='select')&&pages[current]?.annots.includes(selText)?selText:null); }
 const SHAPE_ICONS={
   rect:'<rect x="2.5" y="3.5" width="11" height="9" rx="1"/>',
   ellipse:'<ellipse cx="8" cy="8" rx="5.8" ry="4.6"/>',
@@ -4490,7 +4531,7 @@ async function renderSnap(mode){
     if(w<1||h<1){ x0=0; y0=0; w=d.w; h=d.h; }
   }
   const scale=Math.min(SNAP_PX[snapQ]/Math.max(w,h), 12, Math.sqrt(36e6/(w*h)));
-  const page=await docs[p.doc].pdf.getPage(p.srcIndex+1);
+  const page=await p.src.pdf.getPage(p.srcIndex+1);
   const vp=page.getViewport({scale, rotation:totalRot(p), offsetX:-x0*scale, offsetY:-y0*scale});
   const cv=document.createElement('canvas');
   cv.width=Math.max(1,Math.round(w*scale)); cv.height=Math.max(1,Math.round(h*scale));
@@ -4560,7 +4601,7 @@ function slotAt(cx,cy){
 }
 function applyZoom(z, cx, cy, fx, fy, k){
   if(!pages.length) return;
-  if(txtIn.style.display==='block') txtIn.blur();
+  if(txtIn.style.display==='block') commitText();
   if(fieldEd) commitField();
   if(k===undefined) k=fx===undefined?slotAt(cx,cy):current;
   if(fx===undefined){ const o=slotOrigin(k); fx=(cx-o.x)/zoom; fy=(cy-o.y)/zoom; }
@@ -4604,24 +4645,27 @@ $('btnSaveMenu').onclick=e=>{
 $('btnSaveSel').onclick=saveSelectedPages;
 async function saveFlattened(){
   if(!pages.length) return;
-  if(txtIn.style.display==='block') commitText(); if(fieldEd) commitField();
-  if(!await crossGuard(activeTab,true)) return;
+  commitOpen();
+  const list=pages, name=baseName, near=activeTab.handle;
+  if(!await crossGuard(activeTab,'flatten',list)) return;
   try{
     toast('กำลังสร้างไฟล์…');
-    const bytes=await buildPdf(pages,{flatten:true});
-    if(await saveBytesAs(bytes,`${baseName}-flatten.pdf`)) toast('บันทึกสำเนาแบบฝังถาวรแล้ว ✓ — ไฟล์ที่เปิดอยู่ยังแก้ไขได้ตามเดิม');
+    const bytes=await buildPdf(list,{flatten:true});
+    if(await saveBytesAs(bytes,`${name}-flatten.pdf`,near)) toast('บันทึกสำเนาแบบฝังถาวรแล้ว ✓ — ไฟล์ที่เปิดอยู่ยังแก้ไขได้ตามเดิม');
   }catch(err){ console.error(err); toast('บันทึกไม่สำเร็จ'); }
 }
 async function saveSelectedPages(list){
   if(!Array.isArray(list)) list=pages.filter(p=>selected.has(p));      // in the order they appear now
   if(!list.length) return;
-  const btn=$('btnSaveSel'), old=btn.innerHTML;
+  commitOpen();
+  const btn=$('btnSaveSel'), name=baseName, near=activeTab.handle;
+  if(!await crossGuard(activeTab,'part',list)) return;
   btn.disabled=true;
   try{
     const bytes=await buildPdf(list);
-    if(await saveBytesAs(bytes, `${baseName}-selected.pdf`)) toast(`บันทึก ${list.length} หน้าเป็นไฟล์ใหม่แล้ว ✓`);
+    if(await saveBytesAs(bytes, `${name}-selected.pdf`, near)) toast(`บันทึก ${list.length} หน้าเป็นไฟล์ใหม่แล้ว ✓`);
   }catch(err){ console.error(err); toast('บันทึกไม่สำเร็จ — ไฟล์นี้อาจไม่รองรับ'); }
-  finally{ btn.disabled=false; btn.innerHTML=old; }
+  finally{ btn.disabled=false; }
 }
 /* ---------------- reading protected PDFs ----------------
    pdf.js opens them (asking for the password when there is one); pdf-lib, which copies the pages when
@@ -5062,11 +5106,11 @@ async function prepareSource(d,opt){
 }
 async function prepareSources(list,opt={}){
   const m=new Map();
-  for(const di of new Set(list.map(p=>p.doc))) m.set(di,await prepareSource(docs[di],opt));
+  for(const d of new Set(list.map(p=>p.src))) m.set(d,await prepareSource(d,opt));
   return m;
 }
 async function rasterPage(out,p){                       // last resort for a file pdf-lib cannot read
-  const page=await docs[p.doc].pdf.getPage(p.srcIndex+1), d=dispSize(p);
+  const page=await p.src.pdf.getPage(p.srcIndex+1), d=dispSize(p);
   const scale=Math.min(200/72,Math.sqrt(30e6/(d.w*d.h))), vp=page.getViewport({scale, rotation:totalRot(p)});
   const cv=document.createElement('canvas'); cv.width=Math.floor(vp.width); cv.height=Math.floor(vp.height);
   const c=cv.getContext('2d'); c.fillStyle='#fff'; c.fillRect(0,0,cv.width,cv.height);
@@ -5083,13 +5127,13 @@ async function assemble(list,srcs,opt={}){
   W.ocg=()=>W._ocg||(W._ocg=ctx.register(ctx.obj({Type:'OCG',Name:txt(WY_OCG)})));
   for(const s of srcs.values()){ if(s.raster) continue; s.copier=PDFLib.PDFObjectCopier.for(s.lib.context,ctx); s.first=new Map(); s.used=new Set(); }
   for(const p of list){                               // each kept page gets its place first, so links and bookmarks find it
-    const s=srcs.get(p.doc); if(s.raster||s.first.has(p.srcIndex)||!s.pages[p.srcIndex]) continue;
+    const s=srcs.get(p.src); if(s.raster||s.first.has(p.srcIndex)||!s.pages[p.srcIndex]) continue;
     const r=ctx.nextRef(); s.first.set(p.srcIndex,r); s.copier.traversedObjects.set(s.pages[p.srcIndex].ref,r);
   }
   for(const s of srcs.values()) if(!s.raster) s.pages.forEach((pg,i)=>{ if(!s.first.has(i)) s.copier.traversedObjects.set(pg.ref,PDFLib.PDFNull); });
   const outPages=[];
   for(let i=0;i<list.length;i++){
-    const p=list[i], s=srcs.get(p.doc);
+    const p=list[i], s=srcs.get(p.src);
     if(opt.progress) opt.progress(i,list.length);
     let pg, A, R=totalRot(p);
     if(s.raster||!s.pages[p.srcIndex]){ pg=await rasterPage(out,p); R=0; A=[1,0,0,-1,0,dispSize(p).h]; }
@@ -5099,7 +5143,7 @@ async function assemble(list,srcs,opt={}){
       ctx.assign(ref,node); pg=PDFLib.PDFPage.of(node,ref,out); out.addPage(pg);
       pg.setRotation(PDFLib.degrees(R));
       const ann=node.Annots(); node.set(PN('Annots'),ctx.obj(ann?ann.asArray():[]));   // a list of its own
-      A=await affineFor(docs[p.doc],p.srcIndex,R);
+      A=await affineFor(p.src,p.srcIndex,R);
     }
     outPages.push(pg); W.R=R;
     if(opt.flatten) await flattenMarks(W,pg,p,A);
@@ -5108,8 +5152,9 @@ async function assemble(list,srcs,opt={}){
       for(const a of [...p.annots.filter(a=>!isMarker(a)),...p.annots.filter(isMarker)]){     // markers on top, as on screen
         try{
           const ref=await writeMark(W,pg,A,a);
-          if(ref&&a.g){ const f=first.get(a.g); if(!f) first.set(a.g,ref); else { const dct=ctx.lookup(ref); dct.set(PN('IRT'),f); dct.set(PN('RT'),PN('Group')); } }
-        }catch(err){ console.error('markup',a.type,err); } }
+          if(!ref) throw new Error('nothing written');
+          if(a.g){ const f=first.get(a.g); if(!f) first.set(a.g,ref); else { const dct=ctx.lookup(ref); dct.set(PN('IRT'),f); dct.set(PN('RT'),PN('Group')); } }
+        }catch(err){ console.error('markup',a.type,err); opt.lost=(opt.lost||0)+1; } }
     }
   }
   finishDoc(W,srcs,outPages);
@@ -5150,7 +5195,9 @@ function finishDoc(W,srcs,outPages){
   for(const s of live){
     const oc=s.lib.catalog.lookupMaybe(PN('OCProperties'),PDFLib.PDFDict); if(!oc) continue;
     const c=s.copier.copy(oc), arr=(k,dict)=>{ const v=dict&&dict.lookup(PN(k)); return v instanceof PDFLib.PDFArray?v.asArray():[]; };
-    const D=c.lookup(PN('D')); ocgs.push(...arr('OCGs',c)); on.push(...arr('ON',D)); off.push(...arr('OFF',D)); order.push(...arr('Order',D));
+    const own=r=>{ const g=s.d.occ&&ctx.lookup(r); return g instanceof PDFLib.PDFDict&&g.lookup(PN('Name'))?.decodeText?.()===WY_OCG; };   // its markup is written anew
+    const D=c.lookup(PN('D')), add=(to,k,dict)=>to.push(...arr(k,dict).filter(r=>!own(r)));
+    add(ocgs,'OCGs',c); add(on,'ON',D); add(off,'OFF',D); add(order,'Order',D);
   }
   if(W._ocg){ ocgs.push(W._ocg); on.push(W._ocg); }
   if(ocgs.length) out.catalog.set(PN('OCProperties'),ctx.obj({OCGs:ocgs,D:{Name:txt('Default'),BaseState:'ON',ON:on,OFF:off,Order:order}}));
@@ -5197,7 +5244,8 @@ function joinOutlines(ctx,trees){
   rootDict.set(PN('Count'),PDFLib.PDFNumber.of(n));
   return root;
 }
-async function buildPdf(list,opt={}){
+async function buildPdf(list,opt={}){                // opt.lost comes back as the number of marks that could not be written
+  list=frozen(list);
   await marksReady(list);
   return assemble(list,await prepareSources(list,opt),opt);
 }
@@ -5212,7 +5260,7 @@ async function ownLayerOff(pdf){
 }
 async function xobjectFile(st){
   const D=st.dict, F=D.lookup(PN('Filter')), Wd=D.lookup(PN('Width'))?.asNumber(), H=D.lookup(PN('Height'))?.asNumber();
-  if(F===PN('DCTDecode')) return new File([st.contents],'image.jpg',{type:'image/jpeg'});
+  if(F===PN('DCTDecode')&&!D.get(PN('SMask'))) return new File([st.contents],'image.jpg',{type:'image/jpeg'});
   if(F!==PN('FlateDecode')||!Wd||!H||D.get(PN('DecodeParms'))) return null;
   if((D.lookup(PN('BitsPerComponent'))?.asNumber()||8)!==8) return null;
   const cs=D.lookup(PN('ColorSpace')), nc=cs===PN('DeviceGray')?1:cs===PN('DeviceRGB')?3:0; if(!nc) return null;
@@ -5230,15 +5278,32 @@ async function imageFromAP(lib,dict){
   if(!(n instanceof PDFLib.PDFRawStream)) return null;
   const res=n.dict.lookup(PN('Resources')), xo=res instanceof PDFLib.PDFDict?res.lookup(PN('XObject')):null;
   if(!(xo instanceof PDFLib.PDFDict)) return null;
-  for(const [,v] of xo.entries()){ const st=lib.context.lookup(v); if(st instanceof PDFLib.PDFRawStream){ const f=await xobjectFile(st); if(f) return storeImage(f); } }
+  for(const [,v] of xo.entries()){
+    const st=lib.context.lookup(v); if(!(st instanceof PDFLib.PDFRawStream)) continue;
+    return storeImage((await xobjectFile(st).catch(()=>null)) || await drawnXObject(lib,v,st));
+  }
   return null;
+}
+/* other programs may store the picture another way (filters, predictors, colour spaces…): let pdf.js draw it */
+async function drawnXObject(lib,ref,st){
+  const n=k=>st.dict.lookup(PN(k)).asNumber(), k=Math.min(1,6000/Math.max(n('Width'),n('Height')));
+  const w=Math.max(1,Math.round(n('Width')*k)), h=Math.max(1,Math.round(n('Height')*k));
+  const doc=await PDFLib.PDFDocument.create(), pg=doc.addPage([w,h]);
+  pg.node.setXObject(PN('Im0'),PDFLib.PDFObjectCopier.for(lib.context,doc.context).copy(ref));
+  pg.pushOperators(PDFLib.concatTransformationMatrix(w,0,0,h,0,0),PDFLib.drawObject('Im0'));
+  const pdf=await pdfjsLib.getDocument({data:await doc.save(),...PDFJS_OPT}).promise;
+  try{
+    const page=await pdf.getPage(1), cv=document.createElement('canvas'); cv.width=w; cv.height=h;
+    await page.render({canvasContext:cv.getContext('2d'), viewport:page.getViewport({scale:1}), background:'rgba(0,0,0,0)'}).promise;
+    const bytes=await canvasPng(cv); cv.width=cv.height=0; return new File([bytes],'image.png',{type:'image/png'});
+  }finally{ pdf.destroy(); }
 }
 async function restoreMarks(d,list){
   let info=null; try{ info=(await d.pdf.getMetadata()).info; }catch(e){}
   if(!info?.Custom?.WYPdfBox) return;
   const occ=await ownLayerOff(d.pdf); if(!occ) return;
   let lib; try{ lib=await loadLib(d); }catch(e){ console.warn('markup not restored',e); return; }
-  const lp=lib.getPages(), refs=new Set();
+  const lp=lib.getPages(), refs=new Set(); let failed=0;
   for(const p of list){
     const arr=lp[p.srcIndex]?.node.Annots(); if(!arr) continue;
     const Acache={};
@@ -5246,10 +5311,8 @@ async function restoreMarks(d,list){
       const dict=lib.context.lookup(ref);
       if(!(dict instanceof PDFLib.PDFDict)||!dict.get(PN('WYBox'))) continue;
       try{
-        const raw=dict.lookup(PN('WYData')); if(!raw) continue;
-        const pk=await unpackData(raw instanceof PDFLib.PDFHexString?raw.decodeText():raw.asString()), a=pk.a, R0=pk.R||0;
-        if(!a||!a.type) continue;
-        if(a.type==='img'){ const id=await imageFromAP(lib,dict); if(!id) continue; a.id=id; }
+        const pk=await unpackData(dict.lookup(PN('WYData')).decodeText()), a=pk.a, R0=pk.R||0;
+        if(a.type==='img'){ a.id=await imageFromAP(lib,dict); if(!a.id) throw new Error('no picture'); }
         const rect=dict.lookup(PN('Rect'));
         if(rect instanceof PDFLib.PDFArray&&Array.isArray(pk.r)){               // moved in another program? follow it
           const R=rect.asArray().map(x=>x.asNumber()), dx=R[0]-pk.r[0], dy=R[1]-pk.r[1];
@@ -5261,9 +5324,12 @@ async function restoreMarks(d,list){
         const turn=norm(totalRot(p)-R0);                // the page was turned elsewhere: turn the markup with it
         if(turn){ const tmp={intrinsic:R0,rot:0,baseW:p.baseW,baseH:p.baseH,annots:[a]}; for(let k=0;k<turn/90;k++){ rotAnnots(tmp,true); tmp.rot+=90; } }
         p.annots.push(a); refs.add(refKey(ref));
-      }catch(err){ console.warn('markup not restored',err); }
+      }catch(err){ console.warn('markup not restored',err); failed++; }
     }
   }
+  // the app's layer can only be hidden as a whole: if a single mark did not come back, show the file's own
+  // drawing of all of them (seen, printed and kept on saving, just not editable) rather than lose one
+  if(failed){ list.forEach(p=>{ p.annots=[]; }); d.marksLocked=true; return; }
   if(refs.size){ d.wyRefs=refs; d.occ=occ; }
 }
 
@@ -5279,6 +5345,7 @@ async function fontsFor(list){
 /* every page as one picture (page + everything on it): nothing that was under the markup survives, and the
    new file carries no text, metadata, bookmarks, links, fields or hidden layers */
 async function rasterPdf(list,dpi,q,label){
+  list=frozen(list);
   await marksReady(list);
   const out=await PDFLib.PDFDocument.create({updateMetadata:false});
   for(let i=0;i<list.length;i++){
@@ -5290,11 +5357,11 @@ async function rasterPdf(list,dpi,q,label){
   return out.save();
 }
 async function compressSave(dpi, q){
+  const name=baseName, near=activeTab?.handle, orig=docs.reduce((s,d)=>s+d.bytes.length,0);
   try{
     const bytes=await rasterPdf(pages,dpi,q,'กำลังบีบอัด');
-    const orig=docs.reduce((s,d)=>s+d.bytes.length,0);
     const mb=x=>(x/1048576).toFixed(2);
-    if(await saveBytesAs(bytes, `${baseName}-compressed.pdf`)) toast(`เสร็จแล้ว ✓ ${mb(orig)} MB → ${mb(bytes.length)} MB`);
+    if(await saveBytesAs(bytes, `${name}-compressed.pdf`, near)) toast(`เสร็จแล้ว ✓ ${mb(orig)} MB → ${mb(bytes.length)} MB`);
   }catch(err){
     console.error(err);
     toast('บีบอัดไม่สำเร็จ');
@@ -5307,15 +5374,14 @@ async function compressSave(dpi, q){
 $('btnPrint').onclick=()=>startPrint();
 async function startPrint(){
   if(!pages.length) return;
-  if(txtIn.style.display==='block') commitText();
-  if(fieldEd) commitField();
+  commitOpen();
   const n=selected.size;
   const opts=[{label:`ทั้งไฟล์`, sub:`${pages.length} หน้า`, value:'all', primary:!n}];
   if(n) opts.push({label:'หน้าที่เลือก', sub:`${n} หน้า`, value:'sel', primary:true});
   opts.push({label:'หน้าปัจจุบัน', sub:`หน้า ${current+1}`, value:'cur'}, {label:'ยกเลิก', value:null, link:true});
   const which=await ask('พิมพ์', 'เลือกหน้าที่จะพิมพ์ แล้วเลือกเครื่องพิมพ์ ขนาดกระดาษ และแนวกระดาษในหน้าต่างพิมพ์ถัดไป', opts);
   if(!which) return;
-  const list = which==='all'?pages : which==='sel'?pages.filter(p=>selected.has(p)) : [pages[current]];
+  const list = frozen(which==='all'?pages : which==='sel'?pages.filter(p=>selected.has(p)) : [pages[current]]);
   const root=$('printRoot'); root.replaceChildren();
   try{
     await marksReady(list);
@@ -5323,7 +5389,7 @@ async function startPrint(){
       toast(`กำลังเตรียมพิมพ์… ${i+1}/${list.length}`);
       const p=list[i], d=dispSize(p);
       const scale=Math.min(200/72, Math.sqrt(14e6/(d.w*d.h)));   // ~200 dpi, capped for big sheets
-      const page=await docs[p.doc].pdf.getPage(p.srcIndex+1);
+      const page=await p.src.pdf.getPage(p.srcIndex+1);
       const vp=page.getViewport({scale, rotation:totalRot(p)});
       const cv=document.createElement('canvas'); cv.width=Math.floor(vp.width); cv.height=Math.floor(vp.height);
       const c=cv.getContext('2d'); c.fillStyle='#fff'; c.fillRect(0,0,cv.width,cv.height);
@@ -5440,9 +5506,13 @@ try{ Object.assign(stampOpts, JSON.parse(localStorage.getItem('wy-stamp-opts')||
 const saveStampOpts=()=>{ try{ localStorage.setItem('wy-stamp-opts',JSON.stringify(stampOpts)); }catch(e){} };
 /* stamps made here: {th (1–3 lines), en, c, logo?, logoInk?}  ·  a real rubber stamp from a photo: {th:name, img, c}
    the list lives in localStorage; logos and stamp pictures in IndexedDB 'stampImgs' (this device only)            */
-function customStamps(){ try{ const l=JSON.parse(localStorage.getItem('wy-stamps')||'[]'); return Array.isArray(l)?l.filter(s=>s&&s.th).slice(0,12):[]; }catch(e){ return []; } }
+function customStamps(){ try{ const l=JSON.parse(localStorage.getItem('wy-stamps')||'[]'); return Array.isArray(l)?l.filter(s=>s&&s.th):[]; }catch(e){ return []; } }
+const MAX_STAMPS=40, MAX_SIGS=20;
+/* room for one more? (a stamp with the same name is replaced) */
+function stampRoom(name){ const l=customStamps(); if(l.length<MAX_STAMPS||l.some(x=>x.th===name)) return true;
+  toast(`เก็บตราได้ ${MAX_STAMPS} อัน — ลบอันที่ไม่ใช้ก่อน (เมนูตรา → ลบตราที่สร้างเอง)`); return false; }
 async function saveCustomStamps(l){
-  l=l.slice(0,12); try{ localStorage.setItem('wy-stamps',JSON.stringify(l)); }catch(e){}
+  try{ localStorage.setItem('wy-stamps',JSON.stringify(l)); }catch(e){}
   const keep=new Set(l.flatMap(x=>[x.logo,x.img].filter(Boolean))), all=(await idb.get('stampImgs'))||{};
   let gone=false; for(const k of Object.keys(all)) if(!keep.has(k)){ delete all[k]; stampBmp.delete(k); gone=true; }
   if(gone) await idb.set('stampImgs',all);           // pictures no stamp uses any more
@@ -5499,10 +5569,11 @@ function avgInk(cv){                                 // the colour of the marks,
    keep their own date (a copy may carry the day it was handed in, an "approved" stamp the day it was approved);
    kept only while the app is open, so it is today again after the app is closed. */
 const noon=d=>{ const x=new Date(d); x.setHours(12,0,0,0); return x; };
-const workDate={cross:noon(new Date()), stamp:noon(new Date())};
+const workDate={cross:null, stamp:null};             // null = today, whatever day that is by then
+const dateFor=k=>workDate[k]||noon(new Date());
 const isToday=d=>noon(d).getTime()===noon(new Date()).getTime();
 const thFmt=(d,month)=>d.toLocaleDateString('th-TH',{day:'numeric',month,year:'numeric'});
-const thaiDate=()=>thFmt(workDate.stamp,'short');
+const thaiDate=()=>thFmt(dateFor('stamp'),'short');
 let keepMenu=false;                                 // a phone's calendar takes the focus: don't close the menu under it
 /* ‹ day › — arrows move a day, the day opens a calendar; says so when it isn't today */
 function dateControl(key, onChange, long){
@@ -5510,9 +5581,9 @@ function dateControl(key, onChange, long){
   w.innerHTML=`<button type="button" class="dcBtn" data-d="-1" aria-label="วันก่อนหน้า" title="วันก่อนหน้า">‹</button><label class="dcDay" title="เลือกจากปฏิทิน"><span></span><input type="date" aria-label="เลือกวันที่"></label><button type="button" class="dcBtn" data-d="1" aria-label="วันถัดไป" title="วันถัดไป">›</button><span class="dcWarn" hidden>ไม่ใช่วันนี้ · <button type="button">กลับเป็นวันนี้</button></span>`;
   const inp=w.querySelector('input'), lab=w.querySelector('.dcDay span'), warn=w.querySelector('.dcWarn');
   const iso=d=>`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
-  const show=()=>{ const d=workDate[key]; lab.textContent=thFmt(d,long?'long':'short'); inp.value=iso(d); warn.hidden=isToday(d); };
-  const set=d=>{ workDate[key]=noon(d); show(); onChange&&onChange(); };
-  w.querySelectorAll('.dcBtn').forEach(b=>b.onclick=e=>{ e.stopPropagation(); const d=new Date(workDate[key]); d.setDate(d.getDate()+ +b.dataset.d); set(d); });
+  const show=()=>{ const d=dateFor(key); lab.textContent=thFmt(d,long?'long':'short'); inp.value=iso(d); warn.hidden=isToday(d); };
+  const set=d=>{ workDate[key]=isToday(d)?null:noon(d); show(); onChange&&onChange(); };
+  w.querySelectorAll('.dcBtn').forEach(b=>b.onclick=e=>{ e.stopPropagation(); const d=dateFor(key); d.setDate(d.getDate()+ +b.dataset.d); set(d); });
   inp.onclick=e=>{ e.stopPropagation(); keepMenu=true; try{ inp.showPicker(); }catch(_){} };
   inp.onchange=e=>{ e.stopPropagation(); if(inp.value){ const [y,m,dd]=inp.value.split('-').map(Number); set(new Date(y,m-1,dd,12)); } setTimeout(()=>keepMenu=false,400); };
   inp.onblur=()=>setTimeout(()=>keepMenu=false,400);
@@ -5615,7 +5686,7 @@ function customStampDialog(){
   const done=()=>{ d.remove(); document.removeEventListener('keydown',key,true); };
   let busy=false;
   const ok=async()=>{ if(busy) return;
-    const st={th:stampLines(th.value).join('\n').trim(), en:en.value.trim(), c}; if(!st.th){ th.focus(); return; }
+    const st={th:stampLines(th.value).join('\n').trim(), en:en.value.trim(), c}; if(!st.th){ th.focus(); return; } if(!stampRoom(st.th)) return;
     busy=true;
     if(logoCv){ st.logo=await putStampImg(logoCv); st.logoInk=logoInk(); }
     await saveCustomStamps([st,...customStamps().filter(x=>x.th!==st.th)]); done(); useStamp(st); };
@@ -5661,7 +5732,7 @@ function realStampDialog(){
   const done=()=>{ d.remove(); document.removeEventListener('keydown',key,true); };
   let busy=false;
   const ok=async()=>{
-    if(!out||busy) return; busy=true;
+    if(!out||busy||!stampRoom(name.value.trim()||nm)) return; busy=true;
     const st={th:name.value.trim()||nm, img:await putStampImg(out), c:col||avgInk(out), dateBelow:$q('[data-k=dateBelow]').checked};
     await saveCustomStamps([st,...customStamps().filter(x=>x.th!==st.th)]); done(); useStamp(st);
   };
@@ -5706,7 +5777,9 @@ $('btnStamp').onclick=async e=>{
 
 /* signatures: drawn on a pad (mouse, pen or finger) or imported from a picture, kept in this browser */
 async function getSigs(){ const l=await idb.get('sigs'); return Array.isArray(l)?l:[]; }
-async function addSig(bytes,w,h){ const l=await getSigs(); l.unshift({id:'sg'+Date.now().toString(36), bytes, w, h, t:Date.now()}); await idb.set('sigs',l.slice(0,12)); }
+async function addSig(bytes,w,h){ const l=await getSigs();
+  if(l.length>=MAX_SIGS){ toast(`เก็บลายเซ็นได้ ${MAX_SIGS} อัน — อันนี้ใช้ได้แต่ไม่ถูกบันทึกไว้ ลบอันเก่าก่อน`); return; }
+  l.unshift({id:'sg'+Date.now().toString(36), bytes, w, h, t:Date.now()}); await idb.set('sigs',l); }
 async function useSig(s){
   const id=await storeImage(new File([s.bytes],'signature.png',{type:'image/png'}));
   armPlacing(id, 150, {sig:true}, 'วางลายเซ็นแล้ว — ลากมุมเพื่อปรับขนาด, ลากเพื่อย้าย');
@@ -5789,15 +5862,7 @@ function sigDialog(){
   d.querySelector('[data-act=import]').onclick=async()=>{
     const fs=await pickImages(); if(!fs.length) return;
     try{
-      const bm=await createImageBitmap(fs[0],{imageOrientation:'from-image'}), k=Math.min(1,1600/Math.max(bm.width,bm.height));
-      const t=document.createElement('canvas'); t.width=Math.round(bm.width*k); t.height=Math.round(bm.height*k);
-      const tc=t.getContext('2d',{willReadFrequently:true}); tc.drawImage(bm,0,0,t.width,t.height); bm.close();
-      const im=tc.getImageData(0,0,t.width,t.height), px=im.data;
-      for(let i=0;i<px.length;i+=4){                    // paper -> transparent, ink kept (soft edge)
-        const L=.299*px[i]+.587*px[i+1]+.114*px[i+2];
-        px[i+3]=Math.round(px[i+3]*(L>=225?0:L<=150?1:(225-L)/75));
-      }
-      tc.putImageData(im,0,0);
+      const t=liftInk(await fileCanvas(fs[0],1600)).cv;
       imported=trimAlpha(t,4)||null; strokes=[]; paint();
       if(!imported) toast('ไม่พบลายเซ็นในรูป — ลองรูปที่เซ็นด้วยหมึกเข้มบนกระดาษขาว');
     }catch(err){ console.error(err); toast('นำเข้ารูปไม่สำเร็จ'); }
@@ -5909,7 +5974,7 @@ function pagesFrom(d){
 async function renderPagePicture(p,dpi,fmt,q=.92){
   const d=dispSize(p), want=dpi/72;
   const scale=Math.min(want,16000/Math.max(d.w,d.h),Math.sqrt(60e6/(d.w*d.h)));
-  const page=await docs[p.doc].pdf.getPage(p.srcIndex+1), vp=page.getViewport({scale, rotation:totalRot(p)});
+  const page=await p.src.pdf.getPage(p.srcIndex+1), vp=page.getViewport({scale, rotation:totalRot(p)});
   const cv=document.createElement('canvas'); cv.width=Math.max(1,Math.floor(vp.width)); cv.height=Math.max(1,Math.floor(vp.height));
   const c=cv.getContext('2d'); c.fillStyle='#fff'; c.fillRect(0,0,cv.width,cv.height);
   await page.render({canvasContext:c, viewport:vp, ...occOf(p)}).promise;
@@ -5921,7 +5986,7 @@ let exportPref={fmt:'png', dpi:'150'};
 try{ Object.assign(exportPref, JSON.parse(localStorage.getItem('wy-export')||'{}')); }catch(e){}
 async function exportImagesDialog(preset){
   if(!pages.length) return;
-  if(txtIn.style.display==='block') commitText(); if(fieldEd) commitField();
+  commitOpen();
   const r=await openDialog(`<div class="box wide" role="dialog" aria-label="ส่งออกเป็นรูปภาพ"><b>ส่งออกหน้าเป็นรูปภาพ</b>
       ${pagesPartHtml()}
       <div class="fRow"><label>ชนิดไฟล์</label><div class="seg" data-k="fmt"><button data-v="png">PNG — คมชัด เหมาะกับแบบ/ตัวหนังสือ</button><button data-v="jpg">JPG — ไฟล์เล็ก</button></div></div>
@@ -5938,13 +6003,14 @@ async function exportImagesDialog(preset){
     });
   if(!r) return;
   exportPref={fmt:r.fmt, dpi:String(r.dpi)}; try{ localStorage.setItem('wy-export',JSON.stringify(exportPref)); }catch(e){}
-  const ext=r.fmt==='png'?'png':'jpg', files=[]; let reduced=false;
+  const ext=r.fmt==='png'?'png':'jpg', files=[], name=baseName, N=pages.length, nos=r.list.map(p=>pages.indexOf(p)+1); let reduced=false;
+  r.list=frozen(r.list);
   try{
     await marksReady(r.list);
     for(let i=0;i<r.list.length;i++){
       toast(`กำลังสร้างรูป… ${i+1}/${r.list.length}`);
       const p=r.list[i], pr=await renderPagePicture(p,r.dpi,r.fmt); reduced=reduced||pr.reduced;
-      files.push({name:`${safeName(baseName)}-p${pad3(pages.indexOf(p)+1,pages.length)}.${ext}`, data:pr.data});
+      files.push({name:`${safeName(name)}-p${pad3(nos[i],N)}.${ext}`, data:pr.data});
     }
     const note=reduced?' (หน้าใหญ่มากถูกลดความละเอียดลงให้พอดีกับหน่วยความจำ)':'';
     if(files.length===1){
@@ -5955,13 +6021,13 @@ async function exportImagesDialog(preset){
       else { downloadBlob(new Blob([f.data]),f.name); toast(`บันทึกรูปแล้ว ✓ (โฟลเดอร์ดาวน์โหลด)${note}`); }
       return;
     }
-    const where=await writeMany(files,`${baseName} (รูป)`,`${safeName(baseName)}-รูป.zip`);
+    const where=await writeMany(files,`${name} (รูป)`,`${safeName(name)}-รูป.zip`);
     if(where) toast(`ส่งออก ${files.length} รูปแล้ว ✓ ไปที่ ${where}${note}`);
   }catch(err){ console.error(err); toast('ส่งออกรูปไม่สำเร็จ'); }
 }
 async function splitDialog(){
   if(!pages.length) return;
-  if(txtIn.style.display==='block') commitText(); if(fieldEd) commitField();
+  commitOpen();
   const r=await openDialog(`<div class="box wide" role="dialog" aria-label="แยกไฟล์"><b>แยกไฟล์ PDF</b>
       <span class="note">ไฟล์ที่เปิดอยู่ไม่เปลี่ยน — สร้างไฟล์ใหม่ตามส่วนที่แบ่ง พร้อมมาร์กอัป ลิงก์ และสารบัญที่อยู่ในส่วนนั้น</span>
       <div class="fRow"><label>แบ่งอย่างไร</label><div class="seg" data-k="mode"><button data-v="every">ทุก ๆ N หน้า</button><button data-v="ranges">ตามช่วงหน้า</button><button data-v="each">หน้าละไฟล์</button></div></div>
@@ -5986,17 +6052,20 @@ async function splitDialog(){
       d.querySelector('[data-act=ok]').onclick=()=>{ const g=groups(); if(!g||!g.length){ rIn.focus(); return; } done(g); };
     });
   if(!r) return;
+  const N=pages.length, name=baseName, near=activeTab.handle, no=p=>pages.indexOf(p)+1;
+  const jobs=r.map(g=>({a:no(g[0]), b:no(g[g.length-1]), list:frozen(g)}));
+  if(!await crossGuard(activeTab,'part',r.flat())) return;
   try{
     toast('กำลังเตรียมไฟล์…');
-    await marksReady(pages);
-    const srcs=await prepareSources(r.flat()), files=[];
-    for(let i=0;i<r.length;i++){
-      toast(`กำลังสร้างไฟล์… ${i+1}/${r.length}`);
-      const g=r[i], a=pages.indexOf(g[0])+1, b=pages.indexOf(g[g.length-1])+1;
-      files.push({name:`${safeName(baseName)}-${a===b?`p${pad3(a,pages.length)}`:`p${pad3(a,pages.length)}-${pad3(b,pages.length)}`}.pdf`, data:await assemble(g,srcs)});
+    const all=jobs.flatMap(j=>j.list), files=[];
+    await marksReady(all);
+    const srcs=await prepareSources(all);
+    for(const [i,j] of jobs.entries()){
+      toast(`กำลังสร้างไฟล์… ${i+1}/${jobs.length}`);
+      files.push({name:`${safeName(name)}-p${j.a===j.b?pad3(j.a,N):`${pad3(j.a,N)}-${pad3(j.b,N)}`}.pdf`, data:await assemble(j.list,srcs)});
     }
-    if(files.length===1){ if(await saveBytesAs(files[0].data,files[0].name)) toast('บันทึกแล้ว ✓'); return; }
-    const where=await writeMany(files,`${baseName} (แยกไฟล์)`,`${safeName(baseName)}-แยกไฟล์.zip`);
+    if(files.length===1){ if(await saveBytesAs(files[0].data,files[0].name,near)) toast('บันทึกแล้ว ✓'); return; }
+    const where=await writeMany(files,`${name} (แยกไฟล์)`,`${safeName(name)}-แยกไฟล์.zip`);
     if(where) toast(`แยกเป็น ${files.length} ไฟล์แล้ว ✓ ไปที่ ${where}`);
   }catch(err){ console.error(err); toast('แยกไฟล์ไม่สำเร็จ'); }
 }
@@ -6059,16 +6128,15 @@ async function mergeDialog(){
       if(it.file){ toast(`กำลังอ่าน ${i+1}/${r.length}: ${it.file.name}`); t.pages.push(...await parsePdf(it.file,t.docs)); }
       else{
         const src=it.tab, take=src.selected.size?src.pages.filter(p=>src.selected.has(p)):src.pages;
-        for(const p of take){ const d=src.docs[p.doc]; let di=t.docs.indexOf(d); if(di<0){ t.docs.push(d); di=t.docs.length-1; }
-          t.pages.push({doc:di, srcIndex:p.srcIndex, intrinsic:p.intrinsic, rot:p.rot, baseW:p.baseW, baseH:p.baseH, annots:JSON.parse(JSON.stringify(p.annots)), undo:[]}); }
+        t.pages.push(...take.map(p=>copyPage(p,t.docs)));
       }
     }
-    if(!t.pages.length){ toast('ไม่มีหน้าให้รวม'); t.thumbEl.remove(); t.stageEl.remove(); return; }
+    if(!t.pages.length){ toast('ไม่มีหน้าให้รวม'); dropTabEls(t); return; }
     tabs.push(t); t.dirty=true;
     await activateTab(t,true);
     toast(`รวมแล้ว ${t.pages.length} หน้า จาก ${r.length} ไฟล์ — กด Ctrl+S เพื่อบันทึก`);
   }catch(err){
-    if(t&&!tabs.includes(t)){ t.thumbEl.remove(); t.stageEl.remove(); }
+    if(t&&!tabs.includes(t)) dropTabEls(t);
     if(err?.cancelled){ toast('ยกเลิกการรวมไฟล์'); return; }
     console.error(err); toast('รวมไฟล์ไม่สำเร็จ — มีไฟล์ที่เปิดไม่ได้');
   }
@@ -6081,7 +6149,7 @@ async function mergeDialog(){
 let crossOpts={purpose:'', date:true, certify:true, name:'', sig:'', color:'#1D4ED8'};
 try{ Object.assign(crossOpts, JSON.parse(localStorage.getItem('wy-cross')||'{}')); }catch(e){}
 const CROSS_COLORS=[['น้ำเงิน','#1D4ED8'],['ดำ','#111827'],['แดง','#DC2626']];
-const thaiDateLong=()=>thFmt(workDate.cross,'long');
+const thaiDateLong=()=>thFmt(dateFor('cross'),'long');
 function crossPurpose(s){                           // -> 1 or 2 lines: "ใช้สำหรับ …" … "… เท่านั้น"
   const ls=String(s||'').split(/\r?\n/).map(x=>x.trim()).filter(Boolean).slice(0,2);
   if(!ls.length) return [];
@@ -6216,22 +6284,31 @@ async function crossDialog(){
   crossArm={o:r.o, sig:r.sig}; ovCv.style.cursor='crosshair';
   toast('ลากกรอบครอบตัวบัตรบนหน้า (คลิกเฉย ๆ = ทั้งหน้า) · Esc = ยกเลิก');
 }
-/* normal saves keep markup removable: say so when the file has a cross-out */
-async function crossGuard(t,flatten){
-  if(!t||t.crossOk||!pages.some(p=>p.annots.some(a=>a.cross))) return true;
-  const v=await ask('ไฟล์นี้มีขีดคร่อมสำเนา', flatten
+/* ordinary PDFs keep the markup removable: say so when a page being written has a cross-out.
+   kind: 'save' (asked once per file) · 'flatten' · 'part' (selected pages, split) — new files are for sending, so always asked */
+async function crossGuard(t,kind,list){
+  if(!t||(kind==='save'&&t.crossOk)||!list.some(p=>p.annots.some(a=>a.cross))) return true;
+  const flat=kind==='flatten';
+  const v=await ask('ไฟล์นี้มีขีดคร่อมสำเนา', flat
       ?'Flatten ฝังขีดลงหน้าก็จริง แต่รูปบัตรต้นฉบับยังอยู่ในไฟล์ ดึงแยกออกมาได้ — ถ้าจะส่งให้คนอื่น ให้บันทึกแบบปลอดภัย'
       :'บันทึกแบบปกติ ผู้รับลบขีดคร่อมออกได้ด้วยโปรแกรม PDF ทั่วไป — ถ้าจะส่งให้คนอื่น ให้บันทึกแบบปลอดภัย',
     [{label:'บันทึกแบบปลอดภัยแทน', sub:'ทำเป็นภาพ ลบขีดออกไม่ได้ — สำหรับส่ง', value:'safe', primary:true},
-     {label:flatten?'บันทึก Flatten ต่อ':'บันทึกปกติ', sub:'เก็บไว้แก้ไขเอง ไม่ได้จะส่งให้ใคร', value:'go'},
+     {label:flat?'บันทึก Flatten ต่อ':'บันทึกปกติ', sub:'เก็บไว้แก้ไขเอง ไม่ได้จะส่งให้ใคร', value:'go'},
      {label:'ยกเลิก', value:null, link:true}]);
-  if(v==='safe'){ safeSaveDialog(); return false; }
-  if(v==='go'){ t.crossOk=true; return true; }
+  if(v==='safe'){ safeSaveDialog(kind==='part'?list:null); return false; }
+  if(v==='go'){ if(kind==='save') t.crossOk=true; return true; }
   return false;
 }
-async function safeSaveDialog(){
+/* page objects -> "1-3, 5" */
+function rangesOf(list){
+  const n=list.map(p=>pages.indexOf(p)+1).filter(k=>k>0).sort((a,b)=>a-b), out=[];
+  for(const k of n){ const l=out[out.length-1]; if(l&&k===l[1]+1) l[1]=k; else out.push([k,k]); }
+  return out.map(([a,b])=>a===b?`${a}`:`${a}-${b}`).join(', ');
+}
+async function safeSaveDialog(only=null){            // only: just these pages (coming from "save selected pages" / split)
   if(!pages.length) return;
-  if(txtIn.style.display==='block') commitText(); if(fieldEd) commitField();
+  commitOpen();
+  const name=baseName, near=activeTab.handle;
   const r=await openDialog(`<div class="box wide" role="dialog" aria-label="บันทึกแบบปลอดภัย"><b>บันทึกแบบปลอดภัย (ทำเป็นภาพ)</b>
       <span class="note">ทุกหน้า รวมขีดคร่อม ข้อความ และลายเซ็น กลายเป็นภาพชั้นเดียว — รูปเดิมที่อยู่ใต้ขีดไม่เหลือในไฟล์ ลบหรือแยกขีดออกไม่ได้
         ข้อมูลแฝงในไฟล์ (ชื่อผู้สร้าง สารบัญ ลิงก์ ฟอร์ม เลเยอร์ที่ซ่อน) ถูกตัดออกทั้งหมด</span>
@@ -6241,8 +6318,10 @@ async function safeSaveDialog(){
       <span class="fHint">ตัวหนังสือในไฟล์ใหม่จะค้นหา/คัดลอกไม่ได้ · ไฟล์ที่เปิดอยู่ยังแก้ไขได้ตามเดิม</span>
       <div class="bkBtns"><button class="btn link" data-act="cancel">ยกเลิก</button><button class="btn primary" data-act="ok">บันทึก</button></div></div>`,
     (d,done)=>{
-      segPick(d,'which',selected.size?'sel':'all'); segPick(d,'dpi','200');
-      const rng=d.querySelector('[data-k=range]'), warn=d.querySelector('[data-k=warn]'), err=d.querySelector('[data-k=err]');
+      const rng=d.querySelector('[data-k=range]');
+      if(only&&only.length<pages.length){ segPick(d,'which','range'); rng.value=rangesOf(only); } else segPick(d,'which',selected.size&&!only?'sel':'all');
+      segPick(d,'dpi','200');
+      const warn=d.querySelector('[data-k=warn]'), err=d.querySelector('[data-k=err]');
       const upd=()=>{ rng.hidden=segVal(d,'which')!=='range'; const l=pagesFrom(d); err.hidden=!!l||rng.hidden;
         const bare=(l||[]).filter(p=>!p.annots.length).map(p=>pages.indexOf(p)+1);
         warn.hidden=!bare.length;
@@ -6253,7 +6332,7 @@ async function safeSaveDialog(){
   if(!r) return;
   try{
     const bytes=await rasterPdf(r.list,r.dpi,.9,'กำลังทำเป็นภาพ');
-    if(await saveBytesAs(bytes,`${baseName}-ปลอดภัย.pdf`)) toast('บันทึกแบบปลอดภัยแล้ว ✓ — ทุกหน้าเป็นภาพชั้นเดียว ลบขีดคร่อมออกไม่ได้');
+    if(await saveBytesAs(bytes,`${name}-ปลอดภัย.pdf`,near)) toast('บันทึกแบบปลอดภัยแล้ว ✓ — ทุกหน้าเป็นภาพชั้นเดียว ลบขีดคร่อมออกไม่ได้');
   }catch(err){ console.error(err); toast('บันทึกไม่สำเร็จ'); }
 }
 

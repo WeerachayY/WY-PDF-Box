@@ -1,5 +1,7 @@
 /* WY Pdf Box — service worker: แคชตัวแอปและไลบรารีเพื่อใช้งานออฟไลน์ */
-const CACHE = 'wy-pdf-box-v37';
+const CACHE = 'wy-pdf-box-v38';
+const DATA_CACHE = 'wy-pdf-box-data';           // web fonts and character maps, fetched when needed: kept across versions
+const DATA_HOSTS = ['fonts.googleapis.com', 'fonts.gstatic.com', 'cdn.jsdelivr.net'];
 const SHARE_CACHE = 'wy-pdf-box-share';
 const ASSETS = [
   './',
@@ -27,7 +29,7 @@ self.addEventListener('install', e => {
 self.addEventListener('activate', e => {
   e.waitUntil(
     caches.keys()
-      .then(keys => Promise.all(keys.filter(k => k !== CACHE && k !== SHARE_CACHE).map(k => caches.delete(k))))
+      .then(keys => Promise.all(keys.filter(k => k !== CACHE && k !== SHARE_CACHE && k !== DATA_CACHE).map(k => caches.delete(k))))
       .then(() => self.clients.claim())
   );
 });
@@ -61,14 +63,15 @@ self.addEventListener('fetch', e => {
   }
 
   if (e.request.method !== 'GET') return;
+  const data = DATA_HOSTS.includes(reqUrl.hostname);
   e.respondWith(
-    caches.match(e.request, { ignoreSearch: true }).then(hit =>
+    // the app itself ignores "?shared=1" and the like; for fonts the query says which font, so it counts
+    caches.match(e.request, { ignoreSearch: !data }).then(hit =>
       hit ||
       fetch(e.request).then(res => {
-        const url = e.request.url;
-        if (res.ok && (url.startsWith(self.location.origin) || url.includes('cdnjs.cloudflare.com') || url.includes('fonts.googleapis.com') || url.includes('fonts.gstatic.com'))) {
+        if (res.ok && (data || reqUrl.origin === self.location.origin || reqUrl.hostname === 'cdnjs.cloudflare.com')) {
           const clone = res.clone();
-          caches.open(CACHE).then(c => c.put(e.request, clone));
+          caches.open(data ? DATA_CACHE : CACHE).then(c => c.put(e.request, clone));
         }
         return res;
       })
