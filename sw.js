@@ -1,5 +1,5 @@
 /* WY Pdf Box — service worker: แคชตัวแอปและไลบรารีเพื่อใช้งานออฟไลน์ */
-const CACHE = 'wy-pdf-box-v38';
+const CACHE = 'wy-pdf-box-v39';
 const DATA_CACHE = 'wy-pdf-box-data';           // web fonts and character maps, fetched when needed: kept across versions
 const DATA_HOSTS = ['fonts.googleapis.com', 'fonts.gstatic.com', 'cdn.jsdelivr.net'];
 const SHARE_CACHE = 'wy-pdf-box-share';

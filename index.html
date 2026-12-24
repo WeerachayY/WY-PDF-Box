@@ -706,21 +706,6 @@ select.fieldIn{padding:0}
   <button class="pmore" id="btnColorMore"><i></i>สีอื่นๆ / ดูดสีจากหน้า</button>
 </div>
 
-<div id="cmpModal" style="display:none;position:fixed;inset:0;background:rgba(20,24,30,.35);z-index:50;align-items:center;justify-content:center;padding:20px">
-  <div style="background:var(--panel);border-radius:12px;padding:18px;width:min(380px,100%);display:flex;flex-direction:column;gap:8px">
-    <b style="font-size:14px">บีบอัดไฟล์ PDF</b>
-    <span style="font-size:12px;color:var(--muted);line-height:1.6;margin-bottom:4px">
-      เหมาะกับเอกสารสแกน ทุกหน้าจะถูกแปลงเป็นรูปภาพใหม่ที่ความละเอียดต่ำลง
-      (รอยขีดเขียน/การหมุน/ลำดับหน้า ถูกรวมลงไปด้วย)<br>
-      ⚠️ ข้อความที่ค้นหา/คัดลอกได้ในไฟล์ (ถ้ามี) จะหายไป
-    </span>
-    <button class="btn" data-dpi="200" data-q="0.85" style="justify-content:space-between">คมชัดสูง <small style="color:var(--muted)">200 DPI · ลดขนาดพอประมาณ</small></button>
-    <button class="btn primary" data-dpi="150" data-q="0.80" style="justify-content:space-between">สมดุล (แนะนำ) <small style="opacity:.8">150 DPI · อ่านบนจอคมชัด</small></button>
-    <button class="btn" data-dpi="110" data-q="0.70" style="justify-content:space-between">เล็กที่สุด <small style="color:var(--muted)">110 DPI · เน้นส่งไฟล์</small></button>
-    <button class="btn" id="cmpCancel" style="justify-content:center;border:none;color:var(--muted)">ยกเลิก</button>
-  </div>
-</div>
-
 <div id="toast"></div>
 
 <script>
@@ -806,7 +791,11 @@ function saveSettings(){
   try{ localStorage.setItem(SETTINGS_KEY, JSON.stringify({tool,lastDrawTool,color,recent,sizes,textFont,textBold,snapQ,viewMode,backupOn,shapeKind,shapeFill,shapeFillColor,textBg,userName,markColors})); }catch(e){}
 }
 
-const APP_VERSION = '3.6.1-beta.1';
+/* small remembered choices of one dialog or menu, each under its own key */
+const loadPref=(key,o)=>{ try{ Object.assign(o, JSON.parse(localStorage.getItem(key)||'{}')); }catch(e){} return o; };
+const savePref=(key,v)=>{ try{ localStorage.setItem(key, JSON.stringify(v)); }catch(e){} };
+
+const APP_VERSION = '3.7.0-beta.1';
 const $ = id => document.getElementById(id);
 const viewerEl=$('viewer'), wrap=$('pageWrap'),
       pdfCv=$('pdfCanvas'), ovCv=$('ovCanvas'), octx=ovCv.getContext('2d'), txtIn=$('txtIn'),
@@ -828,6 +817,7 @@ function dispSize(p){ return totalRot(p)%180 ? {w:p.baseH,h:p.baseW} : {w:p.base
 let undoLog=[], redoLog=[];
 function logPush(e){ undoLog.push(e); if(undoLog.length>200) undoLog.shift(); redoLog.length=0; markDirty(); }
 function pushUndo(p){ p.undo.push(JSON.stringify(p.annots)); if(p.undo.length>30) p.undo.shift(); logPush({t:'a',p}); }
+const dropUndo=p=>{ p.undo.pop(); undoLog.pop(); };          // the step just pushed did not happen after all
 function snapPages(){ logPush({t:'pg', pages:[...pages], current}); }
 function markDirty(){ const t=activeTab; if(!t) return; t.rev=(t.rev||0)+1; if(!t.dirty){ t.dirty=true; renderTabs(); } }   // rev: tells a running save about later edits
 /* whatever is being typed goes into the page / the form first */
@@ -868,7 +858,7 @@ function leaveTab(){
   commitOpen();
   if(polyDraft) finishPoly();
   placing=null; crossArm=null;
-  if(selText||selImg||selShape||selMulti){ selText=null; selImg=null; selShape=null; selMulti=null; redrawOverlay(); }
+  clearSel();
   stashTab();
   slotIO.disconnect(); nearSlots.clear();
   slots.forEach(freeSlot);
@@ -975,13 +965,14 @@ async function closeTab(t){
   const i=tabs.indexOf(t);
   if(t===activeTab){ leaveTab(); activeTab=null; }
   tabs.splice(i,1);
-  t.slots.forEach(freeSlot); dropTabEls(t);
+  t.slots.forEach(freeSlot); t.thumbIO?.disconnect(); for(const el of t.thumbEl.children) thumbNear.delete(el); dropTabEls(t);
   // free the PDF engines this tab used, unless another tab still shows pages from them
   for(const d of t.docs) if(!tabs.some(o=>o.docs.includes(d))) { try{ d.pdf.destroy(); }catch(e){} }
   if(!activeTab){
     if(tabs.length) activateTab(tabs[Math.min(i,tabs.length-1)]);
     else showEmpty();
   } else renderTabs();
+  dropUnusedImages();
   saveSession();
   return true;
 }
@@ -1004,8 +995,8 @@ async function parsePdf(file, into=docs){
   catch(err){ if(cancelled){ const e=new Error('cancelled'); e.cancelled=true; throw e; } throw err; }
   const d={pdf, bytes, enc:hasEncrypt(bytes), password, formVals:new Map()};
   const list = [];
-  for(let i=0;i<pdf.numPages;i++){
-    const pg = await pdf.getPage(i+1);
+  const all=await Promise.all(Array.from({length:pdf.numPages},(_,i)=>pdf.getPage(i+1)));
+  for(const [i,pg] of all.entries()){
     const vp0 = pg.getViewport({scale:1, rotation:0});
     list.push({src:d, srcIndex:i, intrinsic:norm(pg.rotate||0), rot:0,
                baseW:vp0.width, baseH:vp0.height, annots:[], undo:[]});
@@ -1159,8 +1150,7 @@ const PAPERS=[['A0',841,1189],['A1',594,841],['A2',420,594],['A3',297,420],['A4'
               ['Letter',215.9,279.4],['Legal',215.9,355.6],['Tabloid',279.4,431.8]];
 const BGS=[['none','ขาวเปล่า'],['grid','ตาราง 5 มม.'],['dots','จุด 5 มม.'],['lines','เส้นบรรทัด']];
 let blankPref={size:'same', orient:'p', bg:'none', cw:210, ch:297}, untitledSeq=0;
-try{ Object.assign(blankPref, JSON.parse(localStorage.getItem('wy-blank')||'{}')); }catch(e){}
-const saveBlankPref=()=>{ try{ localStorage.setItem('wy-blank', JSON.stringify(blankPref)); }catch(e){} };
+loadPref('wy-blank',blankPref);
 const fmtMM=v=>String(Math.round(v*10)/10);
 
 /* size in points for a choice; 'same' = the current page as it shows on screen */
@@ -1222,7 +1212,8 @@ function blankDialog(mode, where){
     const o={...blankPref, count:1, where: where ?? 'after'};
     if(o.size==='same'&&!canSame) o.size='A4';
     if(!o.cw||!o.ch){ o.cw=210; o.ch=297; }
-    const d=document.createElement('div'); d.className='dlg';
+    const {d,close:done}=dialogFrame('',{onClose:res, onKey:e=>{             // Enter = confirm (except on the dialog's own buttons)
+      if(e.key==='Enter'&&!e.target.closest?.('.bkBtns,.stepper')){ e.preventDefault(); ok(); } }});
     const n=current+1, tot=pages.length;
     d.innerHTML=`<div class="box bk" role="dialog" aria-label="${ins?'แทรกหน้าเปล่า':'ไฟล์ใหม่'}">
       <b>${ins?'แทรกหน้าเปล่า':'ไฟล์ใหม่จากหน้าเปล่า'}</b>
@@ -1298,19 +1289,13 @@ function blankDialog(mode, where){
     d.querySelectorAll('#bkBg button').forEach(b=>b.onclick=()=>{ o.bg=b.dataset.v; sync(); });
     d.querySelectorAll('.stepper button').forEach(b=>b.onclick=()=>{ o.count=Math.max(1,Math.min(200,o.count+ +b.dataset.d)); sync(); });
     if(ins) q('#bkWhere').onchange=e=>{ o.where=e.target.value; };
-    const done=v=>{ d.remove(); document.removeEventListener('keydown',key,true); res(v); };
     const ok=()=>{
       if(o.size==='custom'){ o.cw=num(q('#bkW'),20,5000,210); o.ch=num(q('#bkH'),20,5000,297); }
       o.count=num(q('#bkCount'),1,200,1);
-      Object.assign(blankPref,{size:o.size, orient:o.orient, bg:o.bg, cw:o.cw, ch:o.ch}); saveBlankPref();
+      Object.assign(blankPref,{size:o.size, orient:o.orient, bg:o.bg, cw:o.cw, ch:o.ch}); savePref('wy-blank',blankPref);
       done(o);
     };
-    const key=e=>{ if(e.key==='Escape'){ e.stopPropagation(); done(null); }
-                   else if(e.key==='Enter'&&!e.target.closest?.('.bkBtns,.stepper')){ e.preventDefault(); ok(); } };   // Enter = confirm (except on the dialog's own buttons)
-    q('[data-act=ok]').onclick=ok; q('[data-act=cancel]').onclick=()=>done(null);
-    d.addEventListener('pointerdown',e=>{ if(e.target===d) done(null); });
-    document.addEventListener('keydown',key,true);
-    document.body.appendChild(d); sync(); q('[data-act=ok]').focus();
+    q('[data-act=ok]').onclick=ok; sync(); q('[data-act=ok]').focus();
   });
 }
 async function insertBlank(where){
@@ -1337,7 +1322,7 @@ $('btnNew').onclick=newBlankFile; $('btnNew2').onclick=newBlankFile;
    "ต้นฉบับ" puts the very same JPEG/PNG bytes into the PDF (turned by its EXIF flag, never re-encoded);
    the two smaller settings only shrink pictures that are sharper than the sheet can show.          */
 let imgPref={size:'A4', orient:'auto', q:'orig'};
-try{ Object.assign(imgPref, JSON.parse(localStorage.getItem('wy-img')||'{}')); }catch(e){}
+loadPref('wy-img',imgPref);
 const IMG_Q={orig:{dpi:0,jq:.95}, '300':{dpi:300,jq:.88}, '150':{dpi:150,jq:.8}};
 const FIT_DPI=150;                                   // "พอดีรูป": a picture's pixels at 150 dpi
 function pickImages(){
@@ -1417,9 +1402,7 @@ async function encodePicture(file, maxPx, png, jq){ // decode (upright), shrink,
   const c=cv.getContext('2d');
   if(!png){ c.fillStyle='#fff'; c.fillRect(0,0,cv.width,cv.height); }   // JPEG has no transparency
   c.imageSmoothingQuality='high'; c.drawImage(bm,0,0,cv.width,cv.height); bm.close();
-  const blob=await new Promise(r=>cv.toBlob(r, png?'image/png':'image/jpeg', jq));
-  cv.width=cv.height=0;
-  return new Uint8Array(await blob.arrayBuffer());
+  return canvasBytes(cv, png?'image/png':'image/jpeg', jq);
 }
 async function buildImagePdf(list, o){
   const out=await PDFLib.PDFDocument.create(), q=IMG_Q[o.q];
@@ -1472,7 +1455,9 @@ function imageDialog(list, mode, where, opt={}){
     const isIns=()=>o.dest==='insert', esc=t=>String(t).replace(/[<>&"]/g,'');
     if(o.size==='same'&&!canSame) o.size='A4';
     let shown=0;
-    const d=document.createElement('div'); d.className='dlg';
+    const {d,close:done}=dialogFrame('',{onClose:v=>{ closed=true; for(const p of thumbs.values()) p.then(bm=>bm&&bm.close()); res(v); }, onKey:e=>{
+      if(e.key==='Enter'&&!e.target.closest?.('.bkBtns')){ e.preventDefault(); ok(); }
+      else if((e.key==='ArrowLeft'||e.key==='ArrowRight')&&N>1&&e.target.tagName!=='SELECT'){ e.preventDefault(); shown=(shown+(e.key==='ArrowLeft'?-1:1)+N)%N; draw(); } }});
     d.innerHTML=`<div class="box bk" role="dialog" aria-label="รูปภาพ">
       <b class="imTitle"></b>
       <div class="bkBody">
@@ -1558,18 +1543,10 @@ function imageDialog(list, mode, where, opt={}){
     d.querySelectorAll('.pvNav button').forEach(b=>b.onclick=()=>{ shown=(shown+ +b.dataset.n+N)%N; draw(); });
     if(hasWhere) q('#imWhere').onchange=e=>{ o.where=e.target.value; };
     if(offerDest||offerPlace) d.querySelectorAll('#imDest button').forEach(b=>b.onclick=()=>{ o.dest=b.dataset.v; sync(); });
-    const done=v=>{ closed=true; d.remove(); document.removeEventListener('keydown',key,true);
-      for(const p of thumbs.values()) p.then(bm=>bm&&bm.close()); res(v); };
     const ok=()=>{ Object.assign(imgPref,{size:o.size, orient:o.orient, q:o.q}); if(offerPlace) imgPref.pasteDest=o.dest;
-      try{ localStorage.setItem('wy-img', JSON.stringify(imgPref)); }catch(e){}
+      savePref('wy-img',imgPref);
       done(o); };
-    const key=e=>{ if(e.key==='Escape'){ e.stopPropagation(); done(null); }
-                   else if(e.key==='Enter'&&!e.target.closest?.('.bkBtns')){ e.preventDefault(); ok(); }
-                   else if((e.key==='ArrowLeft'||e.key==='ArrowRight')&&N>1&&e.target.tagName!=='SELECT'){ e.preventDefault(); shown=(shown+(e.key==='ArrowLeft'?-1:1)+N)%N; draw(); } };
-    q('[data-act=ok]').onclick=ok; q('[data-act=cancel]').onclick=()=>done(null);
-    d.addEventListener('pointerdown',e=>{ if(e.target===d) done(null); });
-    document.addEventListener('keydown',key,true);
-    document.body.appendChild(d); sync(); q('[data-act=ok]').focus();
+    q('[data-act=ok]').onclick=ok; sync(); q('[data-act=ok]').focus();
   });
 }
 let imagesBusy=false;
@@ -1637,15 +1614,35 @@ function showMenu(at, items){
 }
 document.addEventListener('pointerdown',e=>{ if(menuEl&&!menuEl.contains(e.target)) closeMenu(); },true);
 window.addEventListener('blur',()=>{ if(!keepMenu) closeMenu(); });
+/* the frame every dialog uses: Esc, a click outside and [data-act=cancel] close it with null; only the dialog on top
+   gets the keys. onKey(e) = its own keys, onClose(value) = after it is gone */
+function dialogFrame(html, {onKey, onClose}={}){
+  const d=document.createElement('div'); d.className='dlg'; d.innerHTML=html; let open=true;
+  const close=(v=null)=>{ if(!open) return; open=false; d.remove(); document.removeEventListener('keydown',key,true); onClose?.(v); };
+  const key=e=>{
+    if([...document.querySelectorAll('.dlg')].pop()!==d) return;
+    if(e.key==='Escape'){ e.preventDefault(); e.stopPropagation(); if(menuEl) closeMenu(); else close(); }
+    else onKey?.(e);
+  };
+  d.addEventListener('click',e=>{ if(e.target.closest('[data-act=cancel]')) close(); });
+  d.addEventListener('pointerdown',e=>{ if(e.target===d) close(); });
+  document.addEventListener('keydown',key,true);
+  document.body.appendChild(d);
+  return {d, close};
+}
+/* a row of colour dots: list = [colour, title, extra class], '' = no colour of its own */
+function dotRow(box, list, cur, pick){
+  for(const [c,title='',cls=''] of list){
+    const b=document.createElement('button'); b.className=`dotc ${cls}${c===cur?' on':''}`; if(c) b.style.background=c; b.title=title;
+    b.onclick=()=>{ box.querySelectorAll('.dotc').forEach(x=>x.classList.toggle('on',x===b)); pick(c); }; box.appendChild(b);
+  }
+}
 /* a dialog with buttons; resolves to the chosen value (null = cancelled) */
 function ask(title, note, options){
   return new Promise(res=>{
-    const d=document.createElement('div'); d.className='dlg';
-    const box=document.createElement('div'); box.className='box'; box.setAttribute('role','dialog');
+    const {d,close:done}=dialogFrame('<div class="box" role="dialog"></div>',{onClose:res}), box=d.firstChild;
     const h=document.createElement('b'); h.textContent=title; h.style.wordBreak='break-all'; box.appendChild(h);
     if(note){ const n=document.createElement('span'); n.className='note'; n.textContent=note; box.appendChild(n); }
-    const done=v=>{ d.remove(); document.removeEventListener('keydown',esc,true); res(v); };
-    const esc=e=>{ if(e.key==='Escape'){ e.stopPropagation(); done(null); } };
     for(const o of options){
       if(o.divider){ const t=document.createElement('span'); t.className='note'; t.style.cssText='text-align:center;margin:4px 0 0'; t.textContent=o.label; box.appendChild(t); continue; }
       const b=document.createElement('button'); b.className='btn'+(o.primary?' primary':'')+(o.link?' link':'');
@@ -1654,10 +1651,6 @@ function ask(title, note, options){
       b.onclick=()=>done(o.value);
       box.appendChild(b);
     }
-    d.appendChild(box);
-    d.addEventListener('pointerdown',e=>{ if(e.target===d) done(null); });
-    document.addEventListener('keydown',esc,true);
-    document.body.appendChild(d);
     (box.querySelector('.btn.primary')||box.querySelector('.btn'))?.focus();
   });
 }
@@ -1752,8 +1745,7 @@ async function fillRecent(box, list){
   for(const r of list) box.appendChild(recentRow(r, !!(await tabOf(r.handle))));
 }
 /* every recent file, in a dialog (from the start screen or the open ▾ menu) */
-let recentDlg=null;
-function closeRecentDialog(){ if(recentDlg){ recentDlg.remove(); recentDlg=null; } }
+let recentDlg=null, closeRecentDialog=()=>{};
 async function refreshRecentDialog(){
   if(!recentDlg) return;
   const l=await getRecent(); await fillRecent(recentDlg.querySelector('.recentList'), l);
@@ -1761,19 +1753,13 @@ async function refreshRecentDialog(){
 }
 async function showRecentDialog(){
   closeRecentDialog();
-  const d=document.createElement('div'); d.className='dlg';
-  d.innerHTML=`<div class="box recent" role="dialog" aria-label="ไฟล์ล่าสุด">
+  const {d,close}=dialogFrame(`<div class="box recent" role="dialog" aria-label="ไฟล์ล่าสุด">
     <div class="rhead"><b>ไฟล์ล่าสุด <small class="rcount" style="font-weight:400;color:var(--muted)"></small></b><button class="rlink" data-act="clear">ล้างรายการ</button></div>
     <span class="note">คลิกเพื่อเปิด · 📂 เปิดไฟล์อื่นในโฟลเดอร์เดียวกัน · 📌 ปักหมุดไว้บนสุด · ✕ เอาชื่อออกจากรายการ (ไฟล์จริงไม่ถูกลบ) · คลิกขวาที่ชื่อก็ได้</span>
     <div class="recentList"></div>
-    <div class="bkBtns"><button class="btn" data-act="close">ปิด</button></div></div>`;
-  recentDlg=d;
-  const esc=e=>{ if(e.key==='Escape'&&recentDlg===d&&!menuEl){ e.stopPropagation(); closeRecentDialog(); document.removeEventListener('keydown',esc,true); } };
-  d.querySelector('[data-act=close]').onclick=closeRecentDialog;
+    <div class="bkBtns"><button class="btn" data-act="cancel">ปิด</button></div></div>`,{onClose:()=>{ if(recentDlg===d) recentDlg=null; }});
+  recentDlg=d; closeRecentDialog=close;
   d.querySelector('[data-act=clear]').onclick=clearRecent;
-  d.addEventListener('pointerdown',e=>{ if(e.target===d) closeRecentDialog(); });
-  document.addEventListener('keydown',esc,true);
-  document.body.appendChild(d);
   await refreshRecentDialog();
 }
 async function openHandle(h){
@@ -1935,19 +1921,20 @@ async function showBackups(){
 /* ---------------- thumbnails ---------------- */
 const DRAG_PAGE='application/x-wy-page';
 function rebuildThumbs(){
+  for(const el of thumbList.children) thumbNear.delete(el);
   thumbList.innerHTML='';
   pages.forEach((p,i)=>{
     const el=document.createElement('div');
     el.className='thumb'+(i===current?' cur':'')+(selected.has(p)?' sel':'');
     el.draggable=true;
-    el.dataset.i=i;
+    el.dataset.i=i; el._p=p;
 
     const chk=document.createElement('button');
     chk.className='chk'; chk.title='เลือกหน้า';
     chk.innerHTML='<svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.4"><path d="m3 8.5 3.5 3.5L13 4.5"/></svg>';
     chk.onclick=e=>{e.stopPropagation(); selected.has(p)?selected.delete(p):selected.add(p); refreshThumbClasses();};
 
-    const cv=document.createElement('canvas');
+    const cv=el._cv=document.createElement('canvas'); cv.width=cv.height=0; thumbShape(el);
     const meta=document.createElement('div'); meta.className='meta';
     const pno=document.createElement('span'); pno.className='pno'; pno.textContent=i+1;
     const rb=document.createElement('div'); rb.className='rowbtns';
@@ -1974,8 +1961,8 @@ function rebuildThumbs(){
     });
 
     thumbList.appendChild(el);
-    renderThumb(p,cv);
   });
+  watchThumbs(activeTab);
   refreshSelInfo();
   rebuildSlots();
   renderOutline();
@@ -2003,29 +1990,76 @@ function refreshSelInfo(){
 /* render parameters for a page: files saved by this app hide their own markup layer (it is drawn from the
    editable copy instead, see restoreMarks) */
 function occOf(p){ const d=p.src; return d.occ?{optionalContentConfigPromise:Promise.resolve(d.occ)}:{}; }
-async function marksReady(list){ await fontsFor(list); await Promise.all(list.map(p=>annEntry(p)?.promise)); }
-async function renderThumb(p,cv){
-  const seq=cv._seq=(cv._seq||0)+1;                  // a newer render of this thumbnail wins
-  const off=document.createElement('canvas');
+async function marksReady(list){ await fontsFor(list); await Promise.all(list.map(p=>annEntry(p).promise)); }
+/* page p on a new canvas of its own, scale = pixels per point. W/H: exact size when it must match a box; x0/y0: start
+   there instead of the corner; marks: with everything placed on it ('form' = only the filled-in form values);
+   onTask gets the running pdf.js job (to cancel it) */
+async function pageCanvas(p, scale, {W, H, x0=0, y0=0, marks=true, onTask}={}){
+  const d=dispSize(p), cv=document.createElement('canvas'), c=cv.getContext('2d');
+  const page=await p.src.pdf.getPage(p.srcIndex+1);
+  cv.width=W||Math.max(1,Math.round(d.w*scale)); cv.height=H||Math.max(1,Math.round(d.h*scale));
   try{
-    const page=await p.src.pdf.getPage(p.srcIndex+1);
-    const vp1=page.getViewport({scale:1, rotation:totalRot(p)});
-    const W=Math.round((cv.clientWidth||134)*pixRatio()), H=Math.max(1,Math.round(W*vp1.height/vp1.width)), scale=W*2/vp1.width;
-    const vp=page.getViewport({scale, rotation:totalRot(p)});
-    off.width=W*2; off.height=H*2;
-    await page.render({canvasContext:off.getContext('2d'), viewport:vp, ...occOf(p)}).promise;
-    await annEntry(p)?.promise;
-    const c=off.getContext('2d');
-    c.save(); c.scale(scale,scale); c.globalAlpha=.9; drawPageMarks(c,p); c.restore();
-    if(seq!==cv._seq) return;
-    cv.width=W; cv.height=H; shrinkInto(cv,off);
-  }catch(e){}
-  finally{ off.width=off.height=0; }
+    const task=page.render({canvasContext:c, viewport:page.getViewport({scale, rotation:totalRot(p), offsetX:-x0*scale, offsetY:-y0*scale}), ...occOf(p)});
+    if(onTask) onTask(task);
+    await task.promise;
+  }catch(err){ cv.width=cv.height=0; throw err; }
+  if(marks){
+    await marksReady([p]); c.setTransform(scale,0,0,scale,-x0*scale,-y0*scale);
+    if(marks==='form') drawFormVals(c,p); else drawPageMarks(c,p);
+  }
+  return cv;
 }
+const freeCanvas=cv=>{ cv.width=cv.height=0; };
+/* canvas -> file bytes; the canvas is emptied */
+async function canvasBytes(cv, type='image/png', q){
+  const blob=await new Promise(r=>cv.toBlob(r,type,q)); freeCanvas(cv);
+  if(!blob) throw new Error('toBlob'); return new Uint8Array(await blob.arrayBuffer());
+}
+/* A thumbnail is the page drawn once (kept on the page as p._thumb while its size and rotation stay the same) with the
+   marks painted over it, so a pen stroke never draws the whole sheet again. Only thumbnails near the visible part
+   of the list hold a picture, and they wait until the page in front has been drawn. */
+const thumbNear=new Set();
+function watchThumbs(t){                            // one observer per tab: each list scrolls on its own
+  t.thumbIO?.disconnect();
+  t.thumbIO=new IntersectionObserver(es=>{
+    for(const {target:el,isIntersecting} of es){
+      if(isIntersecting) thumbNear.add(el);
+      else { thumbNear.delete(el); freeCanvas(el._cv); el._drawn=false; }
+    }
+    pumpThumbs();
+  },{root:t.thumbEl, rootMargin:'500px 0px'});
+  for(const el of t.thumbEl.children) t.thumbIO.observe(el);
+}
+let thumbsBusy=false, frontBusy=0;                     // frontBusy: pages in front being drawn right now
+async function pumpThumbs(){
+  if(thumbsBusy) return; thumbsBusy=true;
+  try{
+    for(;;){
+      while(frontBusy) await new Promise(r=>setTimeout(r,15));      // the page in front comes first
+      const el=[...thumbNear].find(x=>!x._drawn); if(!el) break;
+      el._drawn=true; await drawThumb(el);
+    }
+  }finally{ thumbsBusy=false; }
+}
+async function drawThumb(el){
+  const p=el._p, cv=el._cv, d=dispSize(p), W=Math.round((cv.clientWidth||134)*pixRatio()), H=Math.max(1,Math.round(W*d.h/d.w)), key=`${W} ${totalRot(p)}`;
+  try{
+    if(p._thumb?.key!==key){
+      const big=await pageCanvas(p, W*2/d.w, {W:W*2, H:H*2, marks:false}), pic=document.createElement('canvas');
+      pic.width=W; pic.height=H; shrinkInto(pic,big); freeCanvas(big); p._thumb={key,pic};
+      if(!isNear(p)) (await p.src.pdf.getPage(p.srcIndex+1)).cleanup();      // the parsed page itself is not needed any more
+    }
+    await marksReady([p]);
+    if(!thumbNear.has(el)) return;
+    cv.width=W; cv.height=H; const c=cv.getContext('2d'); c.drawImage(p._thumb.pic,0,0);
+    c.scale(W/d.w,W/d.w); c.globalAlpha=.9; drawPageMarks(c,p);
+  }catch(err){ console.warn('thumbnail',err); }
+}
+const thumbShape=el=>{ const d=dispSize(el._p); el._cv.style.aspectRatio=`${d.w} / ${d.h}`; };
 function refreshThumbCanvas(i){
   if(pages[i]){ pages[i]._v=(pages[i]._v||0)+1; schedulePump(); }
   const el=thumbList.children[i]; if(!el) return;
-  renderThumb(pages[i], el.querySelector('canvas'));
+  thumbShape(el); el._drawn=false; pumpThumbs();
 }
 $('btnSelAll').onclick=()=>{pages.forEach(p=>selected.add(p)); refreshThumbClasses();};
 $('btnSelNone').onclick=()=>{selected.clear(); refreshThumbClasses();};
@@ -2085,7 +2119,8 @@ var devFixT=0;
 (function watchRatio(){
   const mq=matchMedia(`(resolution: ${pixRatio()}dppx)`);
   mq.addEventListener('change',()=>{
-    if(pages.length){ layoutSlots(); setCssSize(dispSize(pages[current])); slots.forEach(sl=>{ if(sl) sl.z=null; }); showPage(current); }
+    if(pages.length){ layoutSlots(); setCssSize(dispSize(pages[current])); slots.forEach(sl=>{ if(sl) sl.z=null; }); showPage(current);
+      thumbNear.forEach(el=>{ el._drawn=false; }); pumpThumbs(); }
     watchRatio();
   },{once:true});
 })();
@@ -2100,11 +2135,12 @@ const nearSlots=new Set();
 const slotIO=new IntersectionObserver(es=>{
   for(const e of es){
     const i=+e.target.dataset.i, sl=slots[i]; if(!sl||sl.el!==e.target) continue;
-    if(e.isIntersecting) nearSlots.add(i);
-    else { nearSlots.delete(i); if(!sl.el.contains(wrap)) freeSlot(sl); }
+    if(e.isIntersecting){ nearSlots.add(i); sl.seen=true; }
+    else { nearSlots.delete(i); if(!sl.el.contains(wrap)){ freeSlot(sl); const p=pages[i]; if(sl.seen&&p) p.src.pdf.getPage(p.srcIndex+1).then(g=>g.cleanup()).catch(()=>{}); sl.seen=false; } }
   }
   schedulePump();
 },{root:viewerEl, rootMargin:'60% 0px'});
+const isNear=p=>p===pages[current]||nearSlots.has(pages.indexOf(p));
 function freeSlot(sl){ sl.cp.width=sl.cp.height=0; sl.co.width=sl.co.height=0; sl.z=null; }
 function rebuildSlots(){
   slotIO.disconnect(); nearSlots.clear();
@@ -2133,7 +2169,7 @@ function attachWrap(i){
   const to=slots[i]; if(!to||to.el.contains(wrap)) return false;
   if(fieldEd) commitField();
   if(polyDraft) finishPoly();
-  if(selText||selImg||textSel||selShape||selMulti){ selText=null; selImg=null; textSel=null; selShape=null; selMulti=null; redrawOverlay(); }
+  clearSel(true);
   const from=slots.find(sl=>sl.el.contains(wrap));
   if(from&&pdfCv.width>1){
     from.cp.width=pdfCv.width; from.cp.height=pdfCv.height; from.cp.getContext('2d').drawImage(pdfCv,0,0);
@@ -2147,7 +2183,6 @@ function attachWrap(i){
     pdfCv.width=to.cp.width; pdfCv.height=to.cp.height; pdfCv.getContext('2d').drawImage(to.cp,0,0);
     rs=to.rs; rsZoom=to.z;
   }else{ pdfCv.getContext('2d').clearRect(0,0,pdfCv.width,pdfCv.height); }
-  ovCv.width=imgCv.width=pdfCv.width; ovCv.height=imgCv.height=pdfCv.height;
   return true;
 }
 function fitZoom(){
@@ -2175,28 +2210,22 @@ async function showPage(i){
   setCssSize(d); redrawOverlay();
   updatePager(); refreshThumbClasses();
 
-  const page=await p.src.pdf.getPage(p.srcIndex+1);
-  if(seq!==renderSeq) return;
   // huge drawings at high zoom are capped to what a canvas can hold (stretched slightly instead of going blank)
   const big=(navigator.deviceMemory||4)>=8;
   const pl=renderPlan(d, 16000, big?120e6:40e6, big?64e6:36e6, measuredBox());
-  const z0=zoom;
+  const z0=zoom, W=Math.round(pl.W*pl.ss), H=Math.round(pl.H*pl.ss);
 
   // render off-screen, then swap in: the old picture stays visible while the new one renders
-  if(renderTask){ try{ renderTask.cancel(); }catch(e){} }
-  const off=document.createElement('canvas');
-  off.width=Math.round(pl.W*pl.ss); off.height=Math.round(pl.H*pl.ss);
-  const vp=page.getViewport({scale:off.width/d.w, rotation:totalRot(p)});
-  renderTask=page.render({canvasContext:off.getContext('2d'), viewport:vp, ...occOf(p)});
-  try{ await renderTask.promise; }
-  catch(err){ off.width=off.height=0; if(err?.name!=='RenderingCancelledException') console.error(err); return; }
-  if(seq!==renderSeq){ off.width=off.height=0; return; }
+  renderTask?.cancel(); renderTask=null; frontBusy++;
+  let off;
+  try{ off=await pageCanvas(p, W/d.w, {W, H, marks:false, onTask:t=>{ if(seq===renderSeq) renderTask=t; else t.cancel(); }}); }
+  catch(err){ if(err?.name!=='RenderingCancelledException') console.error(err); return; }
+  finally{ frontBusy--; }
+  if(seq!==renderSeq){ freeCanvas(off); return; }
   renderTask=null;
   rs=pl.W/d.w; rsZoom=z0; curSS=pl.ss;
   pdfCv.width=pl.W; pdfCv.height=pl.H;
-  shrinkInto(pdfCv,off);
-  off.width=off.height=0;
-  ovCv.width=imgCv.width=pdfCv.width; ovCv.height=imgCv.height=pdfCv.height;
+  shrinkInto(pdfCv,off); freeCanvas(off);
   setCssSize(dispSize(pages[current]));            // zoom may have moved while rendering
   redrawOverlay();
   schedulePump();
@@ -2221,37 +2250,64 @@ function setCssSize(d){
   ovCv.style.width=w;  ovCv.style.height=h;
   imgCv.style.width=w; imgCv.style.height=h;
 }
-function paintOverlay(oc, ic, k, p){
-  oc.setTransform(1,0,0,1,0,0); oc.clearRect(0,0,oc.canvas.width,oc.canvas.height);
-  oc.setTransform(k,0,0,k,0,0);
+function paintOverlay(oc, ic, k, p, ox=0, oy=0){    // ox/oy: where the page's corner is on these canvases
+  for(const c of [oc,ic]){ c.setTransform(1,0,0,1,0,0); c.clearRect(0,0,c.canvas.width,c.canvas.height); c.setTransform(k,0,0,k,ox,oy); }
   drawFieldTint(oc,p);
   drawAnnots(oc,p.annots,'m');
-  ic.setTransform(1,0,0,1,0,0); ic.clearRect(0,0,ic.canvas.width,ic.canvas.height);
-  ic.setTransform(k,0,0,k,0,0); drawFormVals(ic,p); drawAnnots(ic,p.annots,'n');
+  drawFormVals(ic,p); drawAnnots(ic,p.annots,'n');
   drawFindHits(oc,p); drawTextSel(oc,p);
   drawSelection(oc); drawPlacing(oc);
 }
-/* markup drawn once at screen resolution right away (cheap while dragging), then again finely
-   once the pointer is still, so it matches the page around it */
-let sharpT=0;
+/* the two layers are as big as the page picture (hundreds of MB on a big sheet): only while something is on them */
+function overlayInUse(p){
+  return !!(p.annots.length||drawing||placing||crossArm||(textSel&&textSel.p===p)||p.src.formVals?.size||findState.hits.length||annLayout(p)?.fields.length);
+}
+function sizeOverlay(p){
+  const on=overlayInUse(p), W=on?pdfCv.width:1, H=on?pdfCv.height:1;
+  if(ovCv.width!==W||ovCv.height!==H){ ovCv.width=imgCv.width=W; ovCv.height=imgCv.height=H; }
+  return on;
+}
+/* markup is drawn once at screen resolution right away (cheap while dragging), then finely once the pointer is still,
+   so it matches the page around it — only the part on screen; scrolling on sharpens the rest */
+let sharpT=0, sharpBox=null;                         // sharpBox: [x0,y0,x1,y1] of ovCv already drawn finely
+function visibleBox(m){                              // the part of the page on screen, in canvas pixels, with a margin
+  const r=ovCv.getBoundingClientRect(), v=viewerEl.getBoundingClientRect(), kx=ovCv.width/r.width, ky=ovCv.height/r.height;
+  return [Math.max(0,Math.floor((v.left-m-r.left)*kx)), Math.max(0,Math.floor((v.top-m-r.top)*ky)),
+          Math.min(ovCv.width,Math.ceil((v.right+m-r.left)*kx)), Math.min(ovCv.height,Math.ceil((v.bottom+m-r.top)*ky))];
+}
+const sharpenSoon=ms=>{ clearTimeout(sharpT); sharpT=setTimeout(sharpenOverlay,ms); };
 function sharpenOverlay(){
   const p=pages[current]; if(!p) return;
-  if(drawing){ sharpT=setTimeout(sharpenOverlay,150); return; }
-  if(curSS<=1||!ovCv.width||!(p.annots.length||p.src.formVals?.size)) return;
-  const W=ovCv.width, H=ovCv.height, hw=Math.round(W*curSS), hh=Math.round(H*curSS);
+  if(drawing) return sharpenSoon(150);
+  if(curSS<=1||ovCv.width<=1||!(p.annots.length||p.src.formVals?.size)) return;
+  const s=visibleBox(0); if(s[2]<=s[0]||s[3]<=s[1]) return;
+  if(sharpBox&&s[0]>=sharpBox[0]&&s[1]>=sharpBox[1]&&s[2]<=sharpBox[2]&&s[3]<=sharpBox[3]) return;
+  const [x0,y0,x1,y1]=sharpBox=visibleBox(150), w=x1-x0, h=y1-y0;
   const a=document.createElement('canvas'), b=document.createElement('canvas');
-  a.width=b.width=hw; a.height=b.height=hh;
-  try{
-    paintOverlay(a.getContext('2d'), b.getContext('2d'), rs*hw/W, p);
-    octx.setTransform(1,0,0,1,0,0); octx.clearRect(0,0,W,H); shrinkInto(ovCv,a);
-    ictx.setTransform(1,0,0,1,0,0); ictx.clearRect(0,0,W,H); shrinkInto(imgCv,b);
-  }finally{ a.width=a.height=b.width=b.height=0; octx.setTransform(rs,0,0,rs,0,0); ictx.setTransform(rs,0,0,rs,0,0); }
+  a.width=b.width=Math.round(w*curSS); a.height=b.height=Math.round(h*curSS);
+  const kx=a.width/w;
+  paintOverlay(a.getContext('2d'), b.getContext('2d'), rs*kx, p, -x0*kx, -y0*kx);
+  for(const [c,src] of [[octx,a],[ictx,b]]){
+    c.save(); c.setTransform(1,0,0,1,0,0); c.clearRect(x0,y0,w,h); c.imageSmoothingQuality='high'; c.drawImage(src,x0,y0,w,h); c.restore(); freeCanvas(src);
+  }
 }
+viewerEl.addEventListener('scroll',()=>{ if(sharpBox) sharpenSoon(160); },{passive:true});
 function redrawOverlay(){
   const p=pages[current]; if(!p) return;
-  paintOverlay(octx, ictx, rs, p);
-  clearTimeout(sharpT); sharpT=setTimeout(sharpenOverlay,140);
+  sharpBox=null;
+  if(sizeOverlay(p)){ paintOverlay(octx, ictx, rs, p); sharpenSoon(140); }
   placeSelBar();
+}
+/* a pen stroke in progress: only what changed is drawn, however much is on the page */
+function growStroke(p,a){
+  const n=a.pts.length, r=a.width/2+2;
+  if(a.type==='pen'){                                // opaque and on top: just the new piece
+    ictx.save(); ictx.setTransform(rs,0,0,rs,0,0); drawAnnots(ictx,[{...a, pts:a.pts.slice(-2)}],'n'); ictx.restore(); return;
+  }
+  const bb=bbNew(); for(const q of a.pts) bbAdd(bb,[q.x,q.y]);     // see-through: the stroke's own area again
+  const x=Math.floor((bb[0]-r)*rs), y=Math.floor((bb[1]-r)*rs), w=Math.ceil((bb[2]+r)*rs)-x, h=Math.ceil((bb[3]+r)*rs)-y;
+  octx.save(); octx.setTransform(1,0,0,1,0,0); octx.beginPath(); octx.rect(x,y,w,h); octx.clip(); octx.clearRect(x,y,w,h);
+  octx.setTransform(rs,0,0,rs,0,0); drawFieldTint(octx,p); drawAnnots(octx,p.annots,'m'); drawFindHits(octx,p); octx.restore();
 }
 
 function updatePager(){
@@ -2302,15 +2358,12 @@ async function pump(){
 async function renderSlot(i){
   const sl=slots[i], p=pages[i], d=dispSize(p), z0=zoom, v0=p._v||0;
   const pl=renderPlan(d, 8000, 12e6, 24e6);
-  const off=document.createElement('canvas');
+  let off=null;
   try{
-    const page=await p.src.pdf.getPage(p.srcIndex+1);
-    off.width=Math.round(pl.W*pl.ss); off.height=Math.round(pl.H*pl.ss);
-    const k=off.width/d.w, vp=page.getViewport({scale:k, rotation:totalRot(p)});
-    await page.render({canvasContext:off.getContext('2d'), viewport:vp, ...occOf(p)}).promise;
-    await annEntry(p)?.promise;
+    const W=Math.round(pl.W*pl.ss), H=Math.round(pl.H*pl.ss), k=W/d.w;
+    off=await pageCanvas(p, k, {W, H, marks:false});
+    await marksReady([p]);
     if(slots[i]!==sl||sl.el.contains(wrap)||!nearSlots.has(i)){ return; }
-    await fontsFor([p]);
     { const c=off.getContext('2d'); c.save(); c.setTransform(k,0,0,k,0,0); drawFormVals(c,p); drawAnnots(c,p.annots,'n'); c.restore(); }
     sl.cp.width=pl.W; sl.cp.height=pl.H; shrinkInto(sl.cp,off);
     if(p.annots.some(isMarker)){
@@ -2321,7 +2374,7 @@ async function renderSlot(i){
     if(slots[i]!==sl||sl.el.contains(wrap)){ sl.cp.width=sl.cp.height=sl.co.width=sl.co.height=0; return; }
     sl.z=z0; sl.v=v0; sl.rs=pl.W/d.w;
   }catch(err){ console.error(err); sl.z=z0; sl.v=v0; }   // don't retry a broken page in a loop
-  finally{ off.width=off.height=0; }
+  finally{ if(off) freeCanvas(off); }
 }
 
 /* view mode: continuous scroll ⇄ one page at a time */
@@ -2605,12 +2658,6 @@ function moveFrom(a,g,dx,dy){
 }
 const snap15=(o,q)=>{ const d=Math.hypot(q.x-o.x,q.y-o.y), t=Math.round(Math.atan2(q.y-o.y,q.x-o.x)/(Math.PI/12))*(Math.PI/12);
   return {x:o.x+d*Math.cos(t), y:o.y+d*Math.sin(t)}; };
-function deleteSelShape(){
-  const p=pages[current]; if(!selShape||!p) return;
-  pushUndo(p); p.annots=p.annots.filter(x=>x!==selShape); selShape=null;
-  redrawOverlay(); refreshThumbCanvas(current);
-}
-
 /* ---------------- text markup: highlight · underline · strikeout on the page's own text ----------------
    {type:'mark', kind:'hl'|'ul'|'so', color, quads:[[x1,y1 … x4,y4] (top-left, top-right, bottom-right, bottom-left)], text} */
 function drawMark(ctx,a){
@@ -2694,10 +2741,22 @@ async function storeImage(file, q='orig'){
   if(upright && Math.max(W,H)<=cap && (kind==='jpg'||/png/i.test(file.type||file.name))) bytes=raw;
   else bytes=await encodePicture(file, Math.max(W,H)>cap?cap:0, png, .92);
   if(!png&&!(bytes[0]===0xFF&&bytes[1]===0xD8)) png=true;
+  const key=toHex(await sha('SHA-256',bytes));
+  for(const [k,v] of imgStore) if(v.key===key) return k;           // e.g. one stamp on many pages: one picture, in memory and in the file
   const bm=await createImageBitmap(new Blob([bytes],{type:png?'image/png':'image/jpeg'}));
   const id='im'+(++imgSeq)+'_'+Date.now().toString(36);
-  imgStore.set(id,{bytes, png, w:bm.width, h:bm.height, bm});
+  imgStore.set(id,{bytes, png, w:bm.width, h:bm.height, bm, key});
   return id;
+}
+function dropUnusedImages(){                         // after a tab is closed: undo steps of the other tabs count as use
+  const used=new Set(), scan=t=>{ for(const m of String(t).matchAll(/"id":"(im[^"]+)"/g)) used.add(m[1]); };
+  if(placing) used.add(placing.id); if(crossArm?.sig) used.add(crossArm.sig);
+  stashTab();
+  for(const t of tabs){
+    const seen=new Set(t.pages); for(const h of [...t.undoLog,...t.redoLog]){ h.pages?.forEach(p=>seen.add(p)); if(h.p) seen.add(h.p); scan(h.state); }
+    for(const p of seen){ p.annots.forEach(a=>a.id&&used.add(a.id)); p.undo.forEach(scan); }
+  }
+  for(const [id,st] of imgStore) if(!used.has(id)){ st.bm.close(); imgStore.delete(id); }
 }
 function drawImg(ctx,a){
   const st=imgStore.get(a.id); if(!st) return;
@@ -2757,7 +2816,7 @@ function startSelect(e,p,pos){
   { const r=multiDown(e,p,pos,touch); if(r!==null) return r; }
   if(selImg&&p.annots.includes(selImg)){
     const a=selImg;
-    if(onHandle(imgDelHandle(a),pos,1.3)){ deleteSelImg(); return false; }
+    if(onHandle(imgDelHandle(a),pos,1.3)){ deleteSel(); return false; }
     if(onHandle(imgRotHandle(a),pos,touch?2.4:1.6)) return rotStart(a,imgCenter(a));
     const c=imgCorner(a,pos,touch);
     if(c){
@@ -2768,7 +2827,7 @@ function startSelect(e,p,pos){
   }
   if(selText&&p.annots.includes(selText)){
     const a=selText;
-    if(onHandle(delHandle(a),pos,1.3)){ deleteSelText(); return false; }
+    if(onHandle(delHandle(a),pos,1.3)){ deleteSel(); return false; }
     if(onHandle(rotHandle(a),pos,touch?2.4:1.6)) return rotStart(a,textCenter(a));
   }
   if(selShape&&p.annots.includes(selShape)){ const r=shapeHandleDown(e,p,pos,touch); if(r!==null) return r; }
@@ -2795,9 +2854,7 @@ function startSelect(e,p,pos){
     drawPid=e.pointerId; return true;
   }
   const wasSel=hit===selText||hit===selImg;
-  selMulti=null;
-  selImg=hit.type==='img'?hit:null; selText=hit.type==='text'?hit:null; selShape=hit.type==='shape'?hit:null;
-  redrawOverlay(); updateSizeUI();
+  selectSet([hit]); redrawOverlay();
   drawing={type:'move', a:hit, sx:pos.x, sy:pos.y, ox:hit.x, oy:hit.y, geo:geomOf(hit), moved:false, wasSel:wasSel&&hit.type==='text', sid:e.pointerId};
   drawPid=e.pointerId; return true;
 }
@@ -2831,24 +2888,10 @@ function hoverSelect(pos){
   if(c==='default'&&p){ const f=fieldAt(p,pos); if(f&&!f.readOnly) c=f.type==='text'?'text':'pointer'; }
   if(ovCv.style.cursor!==c) ovCv.style.cursor=c;
 }
-function deleteSelImg(){
-  const p=pages[current]; if(!selImg||!p) return;
-  pushUndo(p); p.annots=p.annots.filter(x=>x!==selImg); selImg=null;
-  redrawOverlay(); refreshThumbCanvas(current);
-}
 function turnImg(step){
   const p=pages[current]; if(!selImg||!p) return;
   pushUndo(p); selImg.rot=(((selImg.rot||0)+step)%360+360)%360;
   redrawOverlay(); refreshThumbCanvas(current);
-}
-let nudgeT=0;
-function nudgeSel(code, n){
-  const a=selImg||selText||selShape, p=pages[current]; if(!a||!p) return;
-  if(performance.now()-nudgeT>800) pushUndo(p); else markDirty();     // a burst of arrow presses = one undo step
-  nudgeT=performance.now();
-  const d={ArrowLeft:[-1,0],ArrowRight:[1,0],ArrowUp:[0,-1],ArrowDown:[0,1]}[code];
-  moveFrom(a,geomOf(a),d[0]*n,d[1]*n); redrawOverlay();
-  clearTimeout(nudgeSel.t); nudgeSel.t=setTimeout(()=>refreshThumbCanvas(current),300);
 }
 /* ---------------- several objects at once: Shift+click to add, groups move and scale as one ----------------
    a.g = group id: objects with the same id on a page are picked, moved, scaled, recoloured and deleted
@@ -2856,6 +2899,30 @@ function nudgeSel(code, n){
    the current page that are selected together, grouped or not.                                        */
 let selMulti=null;
 const newGid=()=>'g'+Date.now().toString(36)+Math.random().toString(36).slice(2,7);
+/* nothing selected any more; withText: the marked page text too */
+function clearSel(withText=false){
+  if(!(selText||selImg||selShape||selMulti||(withText&&textSel))) return false;
+  selText=selImg=selShape=selMulti=null; if(withText) textSel=null; redrawOverlay(); return true;
+}
+function deleteSel(){                                // whatever is selected: one object, several, a group
+  const p=pages[current], l=selectedList(); if(!l.length) return;
+  pushUndo(p); p.annots=p.annots.filter(x=>!l.includes(x));
+  selectSet([]); redrawOverlay(); refreshThumbCanvas(current);
+}
+function nudge(code,n){
+  const p=pages[current], l=selectedList(); if(!l.length) return;
+  mergeUndo(p,l[0],'nudge');                         // a burst of arrow presses = one undo step
+  const [dx,dy]={ArrowLeft:[-1,0],ArrowRight:[1,0],ArrowUp:[0,-1],ArrowDown:[0,1]}[code];
+  l.forEach(a=>moveFrom(a,geomOf(a),dx*n,dy*n)); redrawOverlay(); thumbSoon();
+}
+/* repeated small changes of one thing (a slider drag, held arrow keys) make one undo step */
+let lastStep={a:null,k:'',t:0}, thumbT=0;
+function mergeUndo(p,a,k){
+  const now=performance.now();
+  if(lastStep.a!==a||lastStep.k!==k||now-lastStep.t>900) pushUndo(p); else markDirty();
+  lastStep={a,k,t:now};
+}
+const thumbSoon=()=>{ const i=current; clearTimeout(thumbT); thumbT=setTimeout(()=>refreshThumbCanvas(i),300); };
 function groupOf(p,a){ if(!a.g) return [a]; const l=p.annots.filter(x=>x.g===a.g); return l.length?l:[a]; }
 function liveMulti(){
   const p=pages[current]; if(!selMulti||!p) return null;
@@ -2867,7 +2934,7 @@ function liveMulti(){
 function isGrouped(l){ const p=pages[current]; return !!(l&&l.length>1&&l[0].g&&l.every(a=>a.g===l[0].g)&&p.annots.filter(x=>x.g===l[0].g).length===l.length); }
 /* select exactly these objects: one = the usual single selection, two or more = selMulti */
 function selectSet(list){
-  selText=selImg=selShape=null; selMulti=null;
+  selText=selImg=selShape=selMulti=null;
   if(list.length===1){ const a=list[0]; if(a.type==='text') selText=a; else if(a.type==='img') selImg=a; else if(a.type==='shape') selShape=a; }
   else if(list.length>1) selMulti=list;
   updateTextUI(); updateSizeUI();
@@ -2909,7 +2976,7 @@ function drawMultiSelection(ctx){
 function multiDown(e,p,pos,touch){
   const l=liveMulti(); if(!l||e.shiftKey) return null;
   const B=multiBox(l);
-  if(onHandle(multiDel(B),pos,1.3)){ deleteMulti(); return false; }
+  if(onHandle(multiDel(B),pos,1.3)){ deleteSel(); return false; }
   const c=multiCorner(B,pos,touch);
   if(c){
     const [u,v]=c, A={x:B.x+(1-u)*B.w, y:B.y+(1-v)*B.h}, C0={x:B.x+u*B.w, y:B.y+v*B.h};
@@ -2944,11 +3011,6 @@ function groupScaleMove(m,pos){
   m.list.forEach((a,i)=>scaleAnnot(a,m.o0[i],m.A,s));
   redrawOverlay();
 }
-function deleteMulti(){
-  const p=pages[current], l=liveMulti(); if(!l) return;
-  pushUndo(p); p.annots=p.annots.filter(x=>!l.includes(x)); selMulti=null;
-  redrawOverlay(); refreshThumbCanvas(current);
-}
 function selectedList(){ const p=pages[current]; return liveMulti()||[selText,selImg,selShape].filter(a=>a&&p?.annots.includes(a)); }
 function groupSel(){
   const p=pages[current], l=liveMulti(); if(!l||isGrouped(l)) return false;
@@ -2963,22 +3025,11 @@ function ungroupSel(){
   selectSet(all.length>1?all:l); redrawOverlay(); refreshThumbCanvas(current);
   toast('แยกกลุ่มแล้ว — คลิกทีละชิ้นเพื่อขยับ · Shift+คลิกเลือกหลายชิ้น แล้ว Ctrl+G รวมกลับ'); return true;
 }
-function nudgeMulti(code,n){
-  const p=pages[current], l=liveMulti(); if(!l) return;
-  if(performance.now()-nudgeT>800) pushUndo(p); else markDirty();
-  nudgeT=performance.now();
-  const d={ArrowLeft:[-1,0],ArrowRight:[1,0],ArrowUp:[0,-1],ArrowDown:[0,1]}[code];
-  l.forEach(a=>moveFrom(a,geomOf(a),d[0]*n,d[1]*n)); redrawOverlay();
-  clearTimeout(nudgeSel.t); nudgeSel.t=setTimeout(()=>refreshThumbCanvas(current),300);
-}
 function applyMultiStyle(ch){
   const p=pages[current], l=liveMulti(); if(!l) return false;
-  const now=performance.now(), k=Object.keys(ch).join();
-  if(styleUndo.a!==l[0]||styleUndo.k!==k||now-styleUndo.t>900) pushUndo(p); else markDirty();
-  styleUndo={a:l[0],k,t:now,h:styleUndo.h};
+  mergeUndo(p,l[0],Object.keys(ch).join());
   for(const a of l) if(a.type!=='img'&&'color' in ch) a.color=ch.color;
-  redrawOverlay(); clearTimeout(styleUndo.h); styleUndo.h=setTimeout(()=>refreshThumbCanvas(current),300);
-  return true;
+  redrawOverlay(); thumbSoon(); return true;
 }
 /* where on the current page the person is looking (page units) */
 function visibleCenter(){
@@ -3618,7 +3669,7 @@ function startDraw(e,t){
   }else if(t==='text'){
     if(selText){                                    // the red × deletes the selected text
       const d=delHandle(selText);
-      if(Math.hypot(pos.x-d.x,pos.y-d.y)<=d.r*1.3){ deleteSelText(); return false; }
+      if(Math.hypot(pos.x-d.x,pos.y-d.y)<=d.r*1.3){ deleteSel(); return false; }
       const h=rotHandle(selText);                   // the round handle turns it
       if(onHandle(h,pos,e.pointerType==='mouse'?1.6:2.4)){
         const a=selText, c=textCenter(a), now=performance.now();
@@ -3645,17 +3696,17 @@ function cancelStroke(){               // a second finger landed: the stroke was
   if(!drawing) return;
   const p=pages[current];
   if(drawing.type==='erase'){ if(drawing.hit) p.annots=JSON.parse(drawing.snapshot); }
-  else if(drawing.type==='gscale'){ drawing.list.forEach((a,i)=>Object.assign(a,drawing.o0[i])); if(drawing.moved){ p.undo.pop(); undoLog.pop(); } }
-  else if(drawing.type==='move'&&drawing.list){ drawing.list.forEach((a,i)=>moveFrom(a,drawing.geos[i],0,0)); if(drawing.moved){ p.undo.pop(); undoLog.pop(); } }
-  else if(drawing.type==='move'){ const a=drawing.a; if(drawing.geo) moveFrom(a,drawing.geo,0,0); else { a.x=drawing.ox; a.y=drawing.oy; } if(drawing.moved){ p.undo.pop(); undoLog.pop(); } }
-  else if(drawing.type==='sresize'){ Object.assign(drawing.a,drawing.o0); if(drawing.moved){ p.undo.pop(); undoLog.pop(); } }
-  else if(drawing.type==='vertex'){ drawing.a.pts=drawing.o0; if(drawing.moved){ p.undo.pop(); undoLog.pop(); } }
-  else if(drawing.type==='newshape'){ const i=p.annots.indexOf(drawing.a); if(i>=0) p.annots.splice(i,1); p.undo.pop(); undoLog.pop(); }
-  else if(drawing.type==='rot'){ const a=drawing.a; a.rot=drawing.r0; a.x=drawing.ox; a.y=drawing.oy; rotLive=null; if(drawing.moved){ p.undo.pop(); undoLog.pop(); } }
-  else if(drawing.type==='resize'){ Object.assign(drawing.a,drawing.o0); if(drawing.moved){ p.undo.pop(); undoLog.pop(); } }
+  else if(drawing.type==='gscale'){ drawing.list.forEach((a,i)=>Object.assign(a,drawing.o0[i])); if(drawing.moved) dropUndo(p); }
+  else if(drawing.type==='move'&&drawing.list){ drawing.list.forEach((a,i)=>moveFrom(a,drawing.geos[i],0,0)); if(drawing.moved) dropUndo(p); }
+  else if(drawing.type==='move'){ const a=drawing.a; if(drawing.geo) moveFrom(a,drawing.geo,0,0); else { a.x=drawing.ox; a.y=drawing.oy; } if(drawing.moved) dropUndo(p); }
+  else if(drawing.type==='sresize'){ Object.assign(drawing.a,drawing.o0); if(drawing.moved) dropUndo(p); }
+  else if(drawing.type==='vertex'){ drawing.a.pts=drawing.o0; if(drawing.moved) dropUndo(p); }
+  else if(drawing.type==='newshape'){ const i=p.annots.indexOf(drawing.a); if(i>=0) p.annots.splice(i,1); dropUndo(p); }
+  else if(drawing.type==='rot'){ const a=drawing.a; a.rot=drawing.r0; a.x=drawing.ox; a.y=drawing.oy; rotLive=null; if(drawing.moved) dropUndo(p); }
+  else if(drawing.type==='resize'){ Object.assign(drawing.a,drawing.o0); if(drawing.moved) dropUndo(p); }
   else if(drawing.type==='textsel'){ textSel=null; }
   else if(drawing.type==='place'||drawing.type==='crossbox'){}
-  else { const i=p.annots.indexOf(drawing); if(i>=0) p.annots.splice(i,1); p.undo.pop(); undoLog.pop(); }
+  else { const i=p.annots.indexOf(drawing); if(i>=0) p.annots.splice(i,1); dropUndo(p); }
   drawing=null; drawPid=null; redrawOverlay();
 }
 function endStroke(){
@@ -3687,7 +3738,7 @@ function endStroke(){
     logPush({t:'a',p});
   }
   drawing=null; drawPid=null;
-  refreshThumbCanvas(current);
+  redrawOverlay(); refreshThumbCanvas(current);
 }
 function startPan(e){
   cancelAnimationFrame(glide);
@@ -3809,7 +3860,7 @@ viewerEl.addEventListener('pointermove',e=>{
       redrawOverlay(); return;
     }
     const last=drawing.pts[drawing.pts.length-1];
-    if(Math.hypot(pos.x-last.x,pos.y-last.y)>.6/Math.max(zoom,.5)){ drawing.pts.push(pos); redrawOverlay(); }
+    if(Math.hypot(pos.x-last.x,pos.y-last.y)>.6/Math.max(zoom,.5)){ drawing.pts.push(pos); growStroke(p,drawing); }
     return;
   }
   if(longPress&&e.pointerId===longPress.id&&Math.hypot(e.clientX-longPress.x,e.clientY-longPress.y)>8) cancelLongPress();
@@ -3902,7 +3953,7 @@ function startShape(e,p,pos){
 function shapeHandleDown(e,p,pos,touch){
   const a=selShape, h=shapeHandleAt(a,pos,touch);
   if(h){
-    if(h.h==='del'){ deleteSelShape(); return false; }
+    if(h.h==='del'){ deleteSel(); return false; }
     if(h.h==='corner'){ drawing={type:'sresize', a, ax:a.x+(1-h.u)*a.w, ay:a.y+(1-h.v)*a.h, o0:{x:a.x,y:a.y,w:a.w,h:a.h}, px:pos.x, py:pos.y, moved:false};
       drawPid=e.pointerId; return true; }
     if(h.h==='vertex'){ drawing={type:'vertex', a, i:h.i, o0:a.pts.map(q=>({x:q.x,y:q.y})), px:pos.x, py:pos.y, moved:false};
@@ -3926,7 +3977,7 @@ function endNewShape(m){
   const tiny=!m.moved || (isBoxShape(a) ? a.w*zoom<4&&a.h*zoom<4 : Math.hypot(a.pts[1].x-a.pts[0].x,a.pts[1].y-a.pts[0].y)*zoom<4);
   if(tiny){
     if(m.hadSel){                                   // a click beside the shape just finished = done with it
-      const i=p.annots.indexOf(a); if(i>=0) p.annots.splice(i,1); p.undo.pop(); undoLog.pop(); redrawOverlay(); return;
+      const i=p.annots.indexOf(a); if(i>=0) p.annots.splice(i,1); dropUndo(p); redrawOverlay(); return;
     }
     const d=dispSize(p);                             // a click on empty paper: a shape of a handy size there
     if(isBoxShape(a)){ const w=Math.min(120,d.w*.3), h=Math.min(72,d.h*.2); Object.assign(a,{x:m.sx-w/2,y:m.sy-h/2,w,h}); }
@@ -3979,7 +4030,7 @@ function finishPoly(cancel=false){
   const d=polyDraft; if(!d) return; polyDraft=null;
   const a=d.a, p=d.p; a.pts.pop();                    // the point that followed the pointer
   a.pts=a.pts.filter((q,i,A)=>!i||Math.hypot(q.x-A[i-1].x,q.y-A[i-1].y)>.5);
-  if(cancel||a.pts.length<2){ const i=p.annots.indexOf(a); if(i>=0) p.annots.splice(i,1); if(p.undo.length){ p.undo.pop(); undoLog.pop(); } }
+  if(cancel||a.pts.length<2){ const i=p.annots.indexOf(a); if(i>=0) p.annots.splice(i,1); if(p.undo.length) dropUndo(p); }
   else selShape=a;
   redrawOverlay(); const i=pages.indexOf(p); if(i>=0) refreshThumbCanvas(i);
 }
@@ -4088,23 +4139,16 @@ function commitText(){
   redrawOverlay(); refreshThumbCanvas(pages.indexOf(p)); updateTextUI();
 }
 function cancelText(){ closeInput(); editingText=null; txtPos=null; inStyle=null; txtPage=null; redrawOverlay(); updateTextUI(); }
-function deleteSelText(){
-  const p=pages[current]; if(!selText||!p) return;
-  pushUndo(p); p.annots=p.annots.filter(x=>x!==selText); selText=null;
-  redrawOverlay(); refreshThumbCanvas(current); updateTextUI();
-}
 /* turn the open box, the selected text, or (nothing in hand) the angle for the next text */
 const fmtDeg=d=>{ d=((d%360)+360)%360; return (Number.isInteger(d)?d:d.toFixed(1))+'°'; };
 function turnText(step, abs=null){
   const turn=r=>abs!=null?abs:(r||0)+step;
   if(txtIn.style.display==='block'&&inStyle){ inStyle.rot=((turn(inStyle.rot)%360)+360)%360; textRot=inStyle.rot; styleInput(); updateTextUI(); return; }
   if(selText&&(tool==='text'||tool==='select')&&pages[current]?.annots.includes(selText)){
-    const p=pages[current], now=performance.now();
-    const nudge=abs==null&&Math.abs(step)<90;       // held [ ] nudges merge into one undo step; 90° turns and resets don't
-    if(!nudge||styleUndo.a!==selText||styleUndo.k!=='rot'||now-styleUndo.t>900) pushUndo(p); else markDirty();
-    styleUndo={a:selText,k:'rot',t:now,h:styleUndo.h};
+    const p=pages[current];
+    if(abs==null&&Math.abs(step)<90) mergeUndo(p,selText,'rot'); else pushUndo(p);       // held [ ] nudges are one undo step; 90° turns and resets each their own
     setTextRot(selText,turn(selText.rot)); textRot=selText.rot||0; redrawOverlay();
-    clearTimeout(styleUndo.h); styleUndo.h=setTimeout(()=>refreshThumbCanvas(current),300);
+    thumbSoon();
   }else textRot=((turn(textRot)%360)+360)%360;
   updateTextUI();
 }
@@ -4112,16 +4156,12 @@ function turnText(step, abs=null){
 function applyTextStyle(ch){
   if(txtIn.style.display==='block'&&inStyle){ Object.assign(inStyle,ch); loadFont(inStyle).then(styleInput); styleInput(); return; }
   if(textInHand()){
-    const p=pages[current], now=performance.now();
-    const k=Object.keys(ch).join();                 // repeated changes of one property (a slider drag) = one undo step
-    if(styleUndo.a!==selText||styleUndo.k!==k||now-styleUndo.t>900) pushUndo(p); else markDirty();
-    styleUndo={a:selText,k,t:now,h:styleUndo.h};
+    mergeUndo(pages[current],selText,Object.keys(ch).join());
     Object.assign(selText,ch);
     loadFont(selText).then(redrawOverlay); redrawOverlay();
-    clearTimeout(styleUndo.h); styleUndo.h=setTimeout(()=>refreshThumbCanvas(current),300);
+    thumbSoon();
   }
 }
-let styleUndo={a:null,k:'',t:0,h:0};
 txtIn.addEventListener('keydown',e=>{ if(e.key==='Enter'){e.preventDefault();commitText();}
                                       if((e.ctrlKey||e.metaKey)&&(e.code==='BracketLeft'||e.code==='BracketRight')){ e.preventDefault(); turnText(e.code==='BracketLeft'?-90:90); }
                                       if(e.key==='Escape'){e.preventDefault();cancelText();} });
@@ -4268,13 +4308,9 @@ const shapeInHand=()=>(tool==='select'||tool==='shape')&&selShape&&pages[current
 function sizeKey(){ if(shapeInHand()) return 'shape'; if(tool==='select'&&textInHand()) return 'text'; const t=tool==='pan'?lastDrawTool:tool; return SIZE_RANGE[t]?t:null; }
 function applyShapeStyle(ch){
   const p=pages[current], a=shapeInHand(); if(!a) return false;
-  const now=performance.now(), k=Object.keys(ch).join();
-  if(styleUndo.a!==a||styleUndo.k!==k||now-styleUndo.t>900) pushUndo(p); else markDirty();
-  styleUndo={a,k,t:now,h:styleUndo.h};
+  mergeUndo(p,a,Object.keys(ch).join());
   Object.assign(a,ch); if(!a.fill) delete a.fill; if(!a.fillColor) delete a.fillColor;
-  redrawOverlay();
-  clearTimeout(styleUndo.h); styleUndo.h=setTimeout(()=>refreshThumbCanvas(current),300);
-  return true;
+  redrawOverlay(); thumbSoon(); return true;
 }
 function updateSizeUI(){
   const k=sizeKey();
@@ -4420,20 +4456,15 @@ document.addEventListener('keydown',e=>{
   if(map[e.code]){ e.preventDefault(); setTool(map[e.code]); }
   else if((e.code==='Enter'||e.code==='NumpadEnter')&&polyDraft){ e.preventDefault(); finishPoly(); }
   else if(e.code==='Escape'&&(placing||polyDraft||crossArm)){ e.preventDefault(); if(placing||crossArm){ cancelPlacing(); toast('ยกเลิกการวาง'); } else finishPoly(true); }
-  else if((e.code==='Delete'||e.code==='Backspace')&&shapeInHand()){ e.preventDefault(); deleteSelShape(); }
   else if(e.code==='Backspace'&&polyDraft&&polyDraft.a.pts.length>2){ e.preventDefault(); polyDraft.a.pts.splice(-2,1); redrawOverlay(); }
   else if(pages.length&&e.code==='Home'){ e.preventDefault(); goToPage(0); }
   else if(pages.length&&e.code==='End'){ e.preventDefault(); goToPage(pages.length-1); }
   else if(e.code==='Escape'){ closeMenu(); closePalette(); closeSnap();
-    if(selText||selImg||textSel||selShape||selMulti){ selText=null; selImg=null; textSel=null; selShape=null; selMulti=null; redrawOverlay(); updateTextUI(); }
+    if(clearSel(true)) updateTextUI();
     else if(!$('findBar').hidden) closeFind(); }
-  else if((e.code==='Delete'||e.code==='Backspace')&&tool==='select'&&liveMulti()){ e.preventDefault(); deleteMulti(); }
-  else if(e.code.startsWith('Arrow')&&tool==='select'&&liveMulti()){ e.preventDefault(); nudgeMulti(e.code, e.shiftKey?10:1); }
-  else if((e.code==='Delete'||e.code==='Backspace')&&selImg&&tool==='select'){ e.preventDefault(); deleteSelImg(); }
-  else if((e.code==='Delete'||e.code==='Backspace')&&selText&&tool==='select'){ e.preventDefault(); deleteSelText(); }
+  else if((e.code==='Delete'||e.code==='Backspace')&&['select','shape','text'].includes(tool)&&selectedList().length){ e.preventDefault(); deleteSel(); }
+  else if(e.code.startsWith('Arrow')&&['select','shape'].includes(tool)&&selectedList().length){ e.preventDefault(); nudge(e.code, e.shiftKey?10:1); }
   else if((e.code==='BracketLeft'||e.code==='BracketRight')&&selImg&&tool==='select'){ e.preventDefault(); turnImg((e.code==='BracketLeft'?-1:1)*(e.shiftKey?1:15)); }
-  else if(e.code.startsWith('Arrow')&&(tool==='select'&&(selImg||selText)||shapeInHand())){ e.preventDefault(); nudgeSel(e.code, e.shiftKey?10:1); }
-  else if((e.code==='Delete'||e.code==='Backspace')&&selText&&tool==='text'){ e.preventDefault(); deleteSelText(); }
   else if((e.code==='BracketLeft'||e.code==='BracketRight')&&tool==='text'){ e.preventDefault(); turnText((e.code==='BracketLeft'?-1:1)*(e.shiftKey?1:15)); }
   else if(pages.length&&(e.code==='PageDown')){ e.preventDefault(); goToPage(current+1); }
   else if(pages.length&&(e.code==='PageUp')){ e.preventDefault(); goToPage(current-1); }
@@ -4531,20 +4562,7 @@ async function renderSnap(mode){
     if(w<1||h<1){ x0=0; y0=0; w=d.w; h=d.h; }
   }
   const scale=Math.min(SNAP_PX[snapQ]/Math.max(w,h), 12, Math.sqrt(36e6/(w*h)));
-  const page=await p.src.pdf.getPage(p.srcIndex+1);
-  const vp=page.getViewport({scale, rotation:totalRot(p), offsetX:-x0*scale, offsetY:-y0*scale});
-  const cv=document.createElement('canvas');
-  cv.width=Math.max(1,Math.round(w*scale)); cv.height=Math.max(1,Math.round(h*scale));
-  const c=cv.getContext('2d');
-  c.fillStyle='#fff'; c.fillRect(0,0,cv.width,cv.height);
-  await page.render({canvasContext:c, viewport:vp, ...occOf(p)}).promise;
-  await marksReady([p]);
-  c.setTransform(scale,0,0,scale,-x0*scale,-y0*scale);
-  drawPageMarks(c,p);
-  const blob=await new Promise(res=>cv.toBlob(res,'image/png'));
-  cv.width=cv.height=0;
-  if(!blob) throw new Error('toBlob failed');
-  return blob;
+  return new Blob([await canvasBytes(await pageCanvas(p, scale, {W:Math.max(1,Math.round(w*scale)), H:Math.max(1,Math.round(h*scale)), x0, y0}))],{type:'image/png'});
 }
 function snapName(mode){ return `${baseName}-p${current+1}${mode==='view'?'-crop':''}.png`; }
 function downloadBlob(blob,name){
@@ -4554,7 +4572,6 @@ function downloadBlob(blob,name){
 async function snapshot(mode){
   if(!pages.length) return;
   if(txtIn.style.display==='block') commitText();
-  if(selText){ selText=null; redrawOverlay(); }       // keep the selection box out of the picture
   const png=renderSnap(mode);
   if(canClipImg){
     closeSnap(); toast('กำลังคัดลอก…');
@@ -4885,7 +4902,6 @@ const streamBytes=async(u,t)=>new Uint8Array(await new Response(new Blob([u]).st
 const inflate=u=>streamBytes(u,new DecompressionStream('deflate'));
 async function packData(o){ return 'z:'+b64(await streamBytes(new TextEncoder().encode(JSON.stringify(o)),new CompressionStream('deflate-raw'))); }
 async function unpackData(s){ return JSON.parse(s.startsWith('z:')?new TextDecoder().decode(await streamBytes(unb64(s.slice(2)),new DecompressionStream('deflate-raw'))):s); }
-const canvasPng=cv=>new Promise((res,rej)=>cv.toBlob(b=>b?b.arrayBuffer().then(x=>res(new Uint8Array(x))):rej(new Error('toBlob')),'image/png'));
 function pdfDate(d=new Date()){
   const z=-d.getTimezoneOffset(), p2=n=>String(Math.abs(Math.trunc(n))).padStart(2,'0');
   return `D:${d.getFullYear()}${p2(d.getMonth()+1)}${p2(d.getDate())}${p2(d.getHours())}${p2(d.getMinutes())}${p2(d.getSeconds())}${z>=0?'+':'-'}${p2(z/60)}'${p2(z%60)}'`;
@@ -4995,7 +5011,7 @@ async function writeMark(W,pg,A,a){
     const c=cv.getContext('2d'); c.scale(Q,Q); c.translate(-lx,-ly);
     if(a.bg){ c.fillStyle=a.bg; c.fillRect(tb.x,tb.y,tb.w,tb.h); }
     c.fillStyle=a.color; c.font=fontCss(a,fs); c.fillText(a.text,a.x,a.y);
-    const img=await W.out.embedPng(await canvasPng(cv)); cv.width=cv.height=0;
+    const img=await W.out.embedPng(await canvasBytes(cv));
     const M=affMul(A,affMul(rotAbout(textPivot(a),a.rot),[lw,0,0,-lh,lx,ly+lh]));
     unitBox(M,bb);
     return addAnnot(W,pg,'FreeText',bbPad(bb,.5),`q ${M.map(fmtN).join(' ')} cm /Im0 Do Q`,{XObject:{Im0:img.ref}},data,
@@ -5021,7 +5037,7 @@ async function flattenMarks(W,pg,p,A){
     const Q=Math.max(1,Math.min(list.some(a=>a.type==='text')?5:3,Math.sqrt(40e6/(d.w*d.h))));
     const cv=document.createElement('canvas'); cv.width=Math.max(1,Math.round(d.w*Q)); cv.height=Math.max(1,Math.round(d.h*Q));
     const c=cv.getContext('2d'); c.scale(Q,Q); drawAnnots(c,list,layer);
-    const img=await W.out.embedPng(await canvasPng(cv)); cv.width=cv.height=0;
+    const img=await W.out.embedPng(await canvasBytes(cv));
     put(img.ref,full,layer==='m'?pg.node.newExtGState('GS',W.ctx.obj({Type:'ExtGState',BM:'Multiply'})):null);
   };
   let run=[];
@@ -5063,7 +5079,7 @@ async function fieldPictureAP(lib,f,value,spec){
     const ff={...spec,w:r.width,h:r.height}, Q=Math.min(6,4000/Math.max(r.width,r.height));
     const cv=document.createElement('canvas'); cv.width=Math.max(1,Math.ceil(r.width*Q)); cv.height=Math.max(1,Math.ceil(r.height*Q));
     const c=cv.getContext('2d'); c.scale(Q,Q); drawFieldValue(c,ff,value,false);
-    const img=await lib.embedPng(await canvasPng(cv)); cv.width=cv.height=0;
+    const img=await lib.embedPng(await canvasBytes(cv));
     w.setNormalAppearance(lib.context.register(lib.context.flateStream(`q ${fmtN(r.width)} 0 0 ${fmtN(r.height)} 0 0 cm /Im0 Do Q`,
       {Type:'XObject',Subtype:'Form',BBox:[0,0,r3(r.width),r3(r.height)],Resources:{XObject:{Im0:img.ref}}})));
   }
@@ -5110,14 +5126,8 @@ async function prepareSources(list,opt={}){
   return m;
 }
 async function rasterPage(out,p){                       // last resort for a file pdf-lib cannot read
-  const page=await p.src.pdf.getPage(p.srcIndex+1), d=dispSize(p);
-  const scale=Math.min(200/72,Math.sqrt(30e6/(d.w*d.h))), vp=page.getViewport({scale, rotation:totalRot(p)});
-  const cv=document.createElement('canvas'); cv.width=Math.floor(vp.width); cv.height=Math.floor(vp.height);
-  const c=cv.getContext('2d'); c.fillStyle='#fff'; c.fillRect(0,0,cv.width,cv.height);
-  await page.render({canvasContext:c, viewport:vp, ...occOf(p)}).promise;
-  c.setTransform(scale,0,0,scale,0,0); drawFormVals(c,p);
-  const blob=await new Promise(r=>cv.toBlob(r,'image/jpeg',.9)); cv.width=cv.height=0;
-  const img=await out.embedJpg(new Uint8Array(await blob.arrayBuffer()));
+  const d=dispSize(p), cv=await pageCanvas(p, Math.min(200/72,Math.sqrt(30e6/(d.w*d.h))), {marks:'form'});
+  const img=await out.embedJpg(await canvasBytes(cv,'image/jpeg',.9));
   const pg=out.addPage([d.w,d.h]); pg.drawImage(img,{x:0,y:0,width:d.w,height:d.h});
   return pg;
 }
@@ -5270,8 +5280,7 @@ async function xobjectFile(st){
   const im=new ImageData(Wd,H), o=im.data;
   for(let i=0,j=0;i<Wd*H;i++,j+=nc){ const k=i*4; if(nc===3){ o[k]=px[j]; o[k+1]=px[j+1]; o[k+2]=px[j+2]; } else o[k]=o[k+1]=o[k+2]=px[j]; o[k+3]=alpha?alpha[i]:255; }
   const cv=document.createElement('canvas'); cv.width=Wd; cv.height=H; cv.getContext('2d').putImageData(im,0,0);
-  const blob=await new Promise(r=>cv.toBlob(r,'image/png')); cv.width=cv.height=0;
-  return blob?new File([blob],'image.png',{type:'image/png'}):null;
+  return new File([await canvasBytes(cv)],'image.png',{type:'image/png'});
 }
 async function imageFromAP(lib,dict){
   const ap=dict.lookup(PN('AP')), n=ap instanceof PDFLib.PDFDict?ap.lookup(PN('N')):null;
@@ -5295,7 +5304,7 @@ async function drawnXObject(lib,ref,st){
   try{
     const page=await pdf.getPage(1), cv=document.createElement('canvas'); cv.width=w; cv.height=h;
     await page.render({canvasContext:cv.getContext('2d'), viewport:page.getViewport({scale:1}), background:'rgba(0,0,0,0)'}).promise;
-    const bytes=await canvasPng(cv); cv.width=cv.height=0; return new File([bytes],'image.png',{type:'image/png'});
+    return new File([await canvasBytes(cv)],'image.png',{type:'image/png'});
   }finally{ pdf.destroy(); }
 }
 async function restoreMarks(d,list){
@@ -5334,11 +5343,15 @@ async function restoreMarks(d,list){
 }
 
 /* ---------------- compress ---------------- */
-const openCompress=()=>{ if(docs.length) $('cmpModal').style.display='flex'; };
-$('cmpCancel').onclick=()=>{ $('cmpModal').style.display='none'; };
-document.querySelectorAll('#cmpModal [data-dpi]').forEach(b=>{
-  b.onclick=()=>{ $('cmpModal').style.display='none'; compressSave(+b.dataset.dpi, +b.dataset.q); };
-});
+async function openCompress(){
+  if(!pages.length) return;
+  const v=await ask('บีบอัดไฟล์ PDF','เหมาะกับเอกสารสแกน — ทุกหน้าถูกแปลงเป็นรูปภาพใหม่ที่ความละเอียดต่ำลง รวมรอยขีดเขียนลงไปด้วย · ข้อความที่ค้นหา/คัดลอกได้ในไฟล์ (ถ้ามี) จะหายไป',[
+    {label:'คมชัดสูง', sub:'200 DPI · ลดขนาดพอประมาณ', value:[200,.85]},
+    {label:'สมดุล (แนะนำ)', sub:'150 DPI · อ่านบนจอคมชัด', value:[150,.8], primary:true},
+    {label:'เล็กที่สุด', sub:'110 DPI · เน้นส่งไฟล์', value:[110,.7]},
+    {label:'ยกเลิก', value:null, link:true}]);
+  if(v) compressSave(...v);
+}
 async function fontsFor(list){
   await Promise.all(list.flatMap(p=>p.annots.filter(a=>a.type==='text').map(loadFont)));
 }
@@ -5387,16 +5400,8 @@ async function startPrint(){
     await marksReady(list);
     for(let i=0;i<list.length;i++){
       toast(`กำลังเตรียมพิมพ์… ${i+1}/${list.length}`);
-      const p=list[i], d=dispSize(p);
-      const scale=Math.min(200/72, Math.sqrt(14e6/(d.w*d.h)));   // ~200 dpi, capped for big sheets
-      const page=await p.src.pdf.getPage(p.srcIndex+1);
-      const vp=page.getViewport({scale, rotation:totalRot(p)});
-      const cv=document.createElement('canvas'); cv.width=Math.floor(vp.width); cv.height=Math.floor(vp.height);
-      const c=cv.getContext('2d'); c.fillStyle='#fff'; c.fillRect(0,0,cv.width,cv.height);
-      await page.render({canvasContext:c, viewport:vp, ...occOf(p)}).promise;
-      c.setTransform(scale,0,0,scale,0,0); drawPageMarks(c,p);
-      const blob=await new Promise(r=>cv.toBlob(r,'image/jpeg',.92)); cv.width=cv.height=0;
-      const img=new Image(); img.src=URL.createObjectURL(blob); root.appendChild(img);
+      const pic=await renderPagePicture(list[i],200,'jpg',.92,14e6);      // ~200 dpi, capped for big sheets
+      const img=new Image(); img.src=URL.createObjectURL(new Blob([pic.data],{type:'image/jpeg'})); root.appendChild(img);
     }
     await Promise.all([...root.querySelectorAll('img')].map(im=>im.decode().catch(()=>{})));
     toast('เปิดหน้าต่างพิมพ์…');
@@ -5473,18 +5478,13 @@ const KEYS=[
 ];
 function showKeys(){
   if(document.querySelector('.dlg')) return;
-  const d=document.createElement('div'); d.className='dlg';
   const kb=k=>k.split('|').map(x=>`<kbd>${x}</kbd>`).join('<span style="color:var(--muted)">/</span>');
-  d.innerHTML=`<div class="box keys" role="dialog" aria-label="คีย์ลัด"><b>คีย์ลัด</b>
+  const {d,close}=dialogFrame(`<div class="box keys" role="dialog" aria-label="คีย์ลัด"><b>คีย์ลัด</b>
     <span class="note">Ctrl+1 และ Ctrl+2 ใช้ได้แน่นอนในแอปที่ติดตั้งแล้ว · บน Mac ใช้ ⌘ แทน Ctrl</span>
     <div class="keysGrid">${KEYS.map(([h,rows])=>`<section><h4>${h}</h4>${rows.map(([n,k])=>`<div class="kr"><span>${n}</span><span class="kk">${kb(k)}</span></div>`).join('')}</section>`).join('')}</div>
-    <div class="bkBtns"><button class="btn primary" data-act="ok">ปิด</button></div></div>`;
-  const done=()=>{ d.remove(); document.removeEventListener('keydown',key,true); };
-  const key=e=>{ if(e.key==='Escape'||e.key==='Enter'||e.key==='?'||e.code==='F1'){ e.preventDefault(); e.stopPropagation(); done(); } };
-  d.querySelector('[data-act=ok]').onclick=done;
-  d.addEventListener('pointerdown',e=>{ if(e.target===d) done(); });
-  document.addEventListener('keydown',key,true);
-  document.body.appendChild(d); d.querySelector('[data-act=ok]').focus({preventScroll:true}); d.querySelector('.box').scrollTop=0;
+    <div class="bkBtns"><button class="btn primary" data-act="cancel">ปิด</button></div></div>`,
+    {onKey:e=>{ if(e.key==='Enter'||e.key==='?'||e.code==='F1'){ e.preventDefault(); e.stopPropagation(); close(); } }});
+  d.querySelector('[data-act=cancel]').focus({preventScroll:true}); d.querySelector('.box').scrollTop=0;
 }
 $('btnKeys').onclick=showKeys;
 
@@ -5502,8 +5502,8 @@ const STAMPS=[
 ];
 const STAMP_COLORS=['#15803D','#0E7490','#1D4ED8','#7E22CE','#B91C1C','#C2410C','#A16207','#6B7280'];
 let stampOpts={date:true, name:true};
-try{ Object.assign(stampOpts, JSON.parse(localStorage.getItem('wy-stamp-opts')||'{}')); }catch(e){}
-const saveStampOpts=()=>{ try{ localStorage.setItem('wy-stamp-opts',JSON.stringify(stampOpts)); }catch(e){} };
+loadPref('wy-stamp-opts',stampOpts);
+const saveStampOpts=()=>savePref('wy-stamp-opts',stampOpts);
 /* stamps made here: {th (1–3 lines), en, c, logo?, logoInk?}  ·  a real rubber stamp from a photo: {th:name, img, c}
    the list lives in localStorage; logos and stamp pictures in IndexedDB 'stampImgs' (this device only)            */
 function customStamps(){ try{ const l=JSON.parse(localStorage.getItem('wy-stamps')||'[]'); return Array.isArray(l)?l.filter(s=>s&&s.th):[]; }catch(e){ return []; } }
@@ -5512,16 +5512,16 @@ const MAX_STAMPS=40, MAX_SIGS=20;
 function stampRoom(name){ const l=customStamps(); if(l.length<MAX_STAMPS||l.some(x=>x.th===name)) return true;
   toast(`เก็บตราได้ ${MAX_STAMPS} อัน — ลบอันที่ไม่ใช้ก่อน (เมนูตรา → ลบตราที่สร้างเอง)`); return false; }
 async function saveCustomStamps(l){
-  try{ localStorage.setItem('wy-stamps',JSON.stringify(l)); }catch(e){}
+  savePref('wy-stamps',l);
   const keep=new Set(l.flatMap(x=>[x.logo,x.img].filter(Boolean))), all=(await idb.get('stampImgs'))||{};
   let gone=false; for(const k of Object.keys(all)) if(!keep.has(k)){ delete all[k]; stampBmp.delete(k); gone=true; }
   if(gone) await idb.set('stampImgs',all);           // pictures no stamp uses any more
 }
 const stampBmp=new Map();                            // picture id -> decoded picture
-async function putStampImg(cv){
-  const blob=await new Promise(r=>cv.toBlob(r,'image/png')), bytes=new Uint8Array(await blob.arrayBuffer());
+async function putStampImg(cv){                      // -> id; the canvas is emptied
+  const {width:w,height:h}=cv, bytes=await canvasBytes(cv);
   const id='si'+Date.now().toString(36)+Math.random().toString(36).slice(2,6), all=(await idb.get('stampImgs'))||{};
-  all[id]={bytes, w:cv.width, h:cv.height}; await idb.set('stampImgs',all); return id;
+  all[id]={bytes, w, h}; await idb.set('stampImgs',all); return id;
 }
 async function stampImgRec(id){ return id?((await idb.get('stampImgs'))||{})[id]||null:null; }
 async function stampPic(id){
@@ -5637,8 +5637,7 @@ async function useStamp(st){
     return;
   }
   const {cv,w}=stampCanvas(st, await stampPic(st.logo));
-  const blob=await new Promise(r=>cv.toBlob(r,'image/png')); cv.width=cv.height=0;
-  const id=await storeImage(new File([blob],'stamp.png',{type:'image/png'}));
+  const id=await storeImage(new File([await canvasBytes(cv)],'stamp.png',{type:'image/png'}));
   armPlacing(id, w, {stamp:{th:label, en:st.en||'', c:st.c}}, `วางตรา "${label}" แล้ว — ลากย้าย, ลากมุมเพื่อย่อขยาย, จุดกลมด้านบนเพื่อหมุน`);
 }
 function promptText(title, note, value='', ph=''){
@@ -5658,7 +5657,8 @@ async function askUserName(){
   toast(userName?`ตั้งชื่อเป็น "${userName}" แล้ว`:'ลบชื่อแล้ว');
 }
 function customStampDialog(){
-  const d=document.createElement('div'); d.className='dlg';
+  const {d,close:done}=dialogFrame('',{onKey:e=>{
+    if(e.key==='Enter'&&(e.target!==th||e.ctrlKey||e.metaKey)&&e.target.tagName!=='BUTTON'){ e.preventDefault(); e.stopPropagation(); ok(); } }});
   d.innerHTML=`<div class="box wide" role="dialog" aria-label="สร้างตราประทับ"><b>สร้างตราประทับเอง</b>
     <div class="fRow"><label>ข้อความหลัก <span style="font-weight:400">— กด Enter ขึ้นบรรทัดใหม่ได้ สูงสุด 3 บรรทัด</span></label><textarea data-k="th" rows="3" maxlength="120" spellcheck="false" placeholder="เช่น ตรวจรับงานแล้ว"></textarea></div>
     <div class="fRow"><label>ข้อความรอง (ไม่ใส่ก็ได้)</label><input type="text" data-k="en" maxlength="40" placeholder="เช่น ACCEPTED"></div>
@@ -5673,8 +5673,7 @@ function customStampDialog(){
   const th=d.querySelector('[data-k=th]'), en=d.querySelector('[data-k=en]'), img=d.querySelector('.stampPv img'), row=d.querySelector('[data-k=clr]');
   const lopts=d.querySelector('[data-k=logoOpts]'), logoInk=()=>d.querySelector('input[name=lm]:checked').value==='ink';
   const pv=()=>{ const {cv}=stampCanvas({th:th.value.trim()||'ตัวอย่าง', en:en.value.trim(), c, logoInk:logoInk()}, logoCv); img.src=cv.toDataURL(); cv.width=cv.height=0; };
-  for(const k of STAMP_COLORS){ const b=document.createElement('button'); b.className='dotc'+(k===c?' on':''); b.style.background=k;
-    b.onclick=()=>{ c=k; row.querySelectorAll('.dotc').forEach(x=>x.classList.toggle('on',x===b)); pv(); }; row.appendChild(b); }
+  dotRow(row, STAMP_COLORS.map(k=>[k]), c, k=>{ c=k; pv(); });
   th.oninput=en.oninput=pv; d.querySelectorAll('input[name=lm]').forEach(r=>r.onchange=pv);
   th.addEventListener('keydown',e=>{ if(e.key==='Enter'&&!e.ctrlKey&&!e.metaKey&&th.value.split('\n').length>=3) e.preventDefault(); });   // 3 lines at most
   d.querySelector('[data-act=logo]').onclick=async()=>{
@@ -5683,23 +5682,17 @@ function customStampDialog(){
     catch(err){ console.error(err); toast('เปิดรูปโลโก้ไม่สำเร็จ'); }
   };
   d.querySelector('[data-act=nologo]').onclick=()=>{ logoCv=null; lopts.hidden=true; pv(); };
-  const done=()=>{ d.remove(); document.removeEventListener('keydown',key,true); };
   let busy=false;
   const ok=async()=>{ if(busy) return;
     const st={th:stampLines(th.value).join('\n').trim(), en:en.value.trim(), c}; if(!st.th){ th.focus(); return; } if(!stampRoom(st.th)) return;
     busy=true;
     if(logoCv){ st.logo=await putStampImg(logoCv); st.logoInk=logoInk(); }
     await saveCustomStamps([st,...customStamps().filter(x=>x.th!==st.th)]); done(); useStamp(st); };
-  const key=e=>{ if(e.key==='Escape'){ e.preventDefault(); e.stopPropagation(); done(); }
-    else if(e.key==='Enter'&&(e.target!==th||e.ctrlKey||e.metaKey)&&e.target.tagName!=='BUTTON'){ e.preventDefault(); e.stopPropagation(); ok(); } };
-  d.querySelector('[data-act=cancel]').onclick=done; d.querySelector('[data-act=ok]').onclick=ok;
-  d.addEventListener('pointerdown',e=>{ if(e.target===d) done(); });
-  document.addEventListener('keydown',key,true);
-  document.body.appendChild(d); pv(); th.focus();
+  d.querySelector('[data-act=ok]').onclick=ok; pv(); th.focus();
 }
 /* a real rubber stamp: stamped once on blank white paper, photographed or scanned, paper removed */
 function realStampDialog(){
-  const d=document.createElement('div'); d.className='dlg';
+  const {d,close:done}=dialogFrame('',{onKey:e=>{ if(e.key==='Enter'&&e.target.tagName!=='BUTTON'){ e.preventDefault(); e.stopPropagation(); ok(); } }});
   d.innerHTML=`<div class="box wide" role="dialog" aria-label="นำเข้าตรายางจริง"><b>นำเข้าตรายางจริง</b>
     <span class="note">ปั๊มตราลงกระดาษขาวเปล่า แล้วถ่ายรูปตรง ๆ ในที่สว่าง หรือสแกน — แอปลบพื้นกระดาษออกให้ ได้ตราหน้าตาเหมือนของจริง</span>
     <div class="sigTools"><button class="btn" data-act="pick">เลือกรูปตรา…</button></div>
@@ -5722,26 +5715,18 @@ function realStampDialog(){
     out=col?inkCol(t,col):t; img.src=out.toDataURL(); img.hidden=false; $q('.pvEmpty').hidden=true; okBtn.disabled=false;
   };
   let raf=0; str.oninput=()=>{ cancelAnimationFrame(raf); raf=requestAnimationFrame(build); };
-  for(const [k2,t] of [['','สีเดิมจากรูป'],...STAMP_COLORS.map(x=>[x,'']),['#111827','ดำ']]){
-    const b=document.createElement('button'); b.className='dotc'+(k2===col?' on':'')+(k2?'':' orig'); if(k2) b.style.background=k2; b.title=t||'';
-    b.onclick=()=>{ col=k2; row.querySelectorAll('.dotc').forEach(x=>x.classList.toggle('on',x===b)); build(); }; row.appendChild(b); }
+  dotRow(row, [['','สีเดิมจากรูป','orig'],...STAMP_COLORS.map(x=>[x]),['#111827','ดำ']], '', k=>{ col=k; build(); });
   $q('[data-act=pick]').onclick=async()=>{
     const fs=await pickImages(); if(!fs.length) return;
     try{ src=await fileCanvas(fs[0],1400); build(); }catch(err){ console.error(err); toast('เปิดรูปไม่สำเร็จ'); }
   };
-  const done=()=>{ d.remove(); document.removeEventListener('keydown',key,true); };
   let busy=false;
   const ok=async()=>{
     if(!out||busy||!stampRoom(name.value.trim()||nm)) return; busy=true;
-    const st={th:name.value.trim()||nm, img:await putStampImg(out), c:col||avgInk(out), dateBelow:$q('[data-k=dateBelow]').checked};
+    const c=col||avgInk(out), st={th:name.value.trim()||nm, img:await putStampImg(out), c, dateBelow:$q('[data-k=dateBelow]').checked};      // (storing empties the canvas)
     await saveCustomStamps([st,...customStamps().filter(x=>x.th!==st.th)]); done(); useStamp(st);
   };
-  const key=e=>{ if(e.key==='Escape'){ e.preventDefault(); e.stopPropagation(); done(); }
-    else if(e.key==='Enter'&&e.target.tagName!=='BUTTON'){ e.preventDefault(); e.stopPropagation(); ok(); } };
-  $q('[data-act=cancel]').onclick=done; okBtn.onclick=ok;
-  d.addEventListener('pointerdown',e=>{ if(e.target===d) done(); });
-  document.addEventListener('keydown',key,true);
-  document.body.appendChild(d); $q('[data-act=pick]').focus();
+  okBtn.onclick=ok; $q('[data-act=pick]').focus();
 }
 let stampUrls=[];
 $('btnStamp').onclick=async e=>{
@@ -5824,8 +5809,7 @@ function trimAlpha(cv,margin=6){
   return out;
 }
 function sigDialog(){
-  const d=document.createElement('div'); d.className='dlg';
-  d.innerHTML=`<div class="box wide" role="dialog" aria-label="ลายเซ็น"><b>ลายเซ็น</b>
+  const {d,close:done}=dialogFrame(`<div class="box wide" role="dialog" aria-label="ลายเซ็น"><b>ลายเซ็น</b>
     <span class="note">เซ็นในกรอบด้วยเมาส์ ปากกา หรือนิ้ว — หรือนำเข้ารูปลายเซ็นที่ถ่าย/สแกนไว้ (พื้นขาวจะถูกลบออกให้)</span>
     <canvas class="sigPad"></canvas>
     <div class="sigTools"><span class="fHint">สีหมึก</span>
@@ -5833,8 +5817,7 @@ function sigDialog(){
       <button class="dotc" data-c="#1D4ED8" style="background:#1D4ED8" title="น้ำเงิน"></button>
       <span class="spacer"></span><button class="btn" data-act="import">นำเข้ารูป…</button><button class="btn" data-act="clear">ล้าง</button></div>
     <label class="fInline"><input type="checkbox" data-act="keep" checked> บันทึกไว้ใช้ครั้งต่อไป (เก็บในเครื่องนี้เท่านั้น)</label>
-    <div class="bkBtns"><button class="btn link" data-act="cancel">ยกเลิก</button><button class="btn primary" data-act="ok" disabled>ใช้ลายเซ็นนี้</button></div></div>`;
-  document.body.appendChild(d);
+    <div class="bkBtns"><button class="btn link" data-act="cancel">ยกเลิก</button><button class="btn primary" data-act="ok" disabled>ใช้ลายเซ็นนี้</button></div></div>`);
   const cv=d.querySelector('canvas'), K=2;
   cv.width=Math.round(cv.clientWidth*K); cv.height=Math.round(cv.clientHeight*K);
   const c=cv.getContext('2d'); c.scale(K,K); c.lineCap='round'; c.lineJoin='round';
@@ -5867,22 +5850,18 @@ function sigDialog(){
       if(!imported) toast('ไม่พบลายเซ็นในรูป — ลองรูปที่เซ็นด้วยหมึกเข้มบนกระดาษขาว');
     }catch(err){ console.error(err); toast('นำเข้ารูปไม่สำเร็จ'); }
   };
-  const done=()=>{ d.remove(); document.removeEventListener('keydown',key,true); };
   const ok=async()=>{
     if(okBtn.disabled) return;
     const full=document.createElement('canvas'); full.width=cv.width; full.height=cv.height;
     full.getContext('2d').drawImage(cv,0,0);
     const t=trimAlpha(full,6); full.width=full.height=0;
     if(!t){ toast('ยังไม่มีลายเซ็นในกรอบ'); return; }
-    const blob=await new Promise(r=>t.toBlob(r,'image/png')), bytes=new Uint8Array(await blob.arrayBuffer());
-    if(d.querySelector('[data-act=keep]').checked) await addSig(bytes,t.width,t.height);
-    t.width=t.height=0; done();
+    const {width,height}=t, bytes=await canvasBytes(t);
+    if(d.querySelector('[data-act=keep]').checked) await addSig(bytes,width,height);
+    done();
     useSig({bytes,w:0,h:0});
   };
-  const key=e=>{ if(e.key==='Escape'){ e.preventDefault(); e.stopPropagation(); done(); } };
-  d.querySelector('[data-act=cancel]').onclick=done; okBtn.onclick=ok;
-  document.addEventListener('keydown',key,true);
-  paint();
+  okBtn.onclick=ok; paint();
 }
 
 /* ---------------- export pages as pictures · split · merge ---------------- */
@@ -5944,16 +5923,10 @@ function segPick(box,k,v){ box.querySelectorAll(`.seg[data-k="${k}"] button`).fo
 function segVal(box,k){ return box.querySelector(`.seg[data-k="${k}"] button.on`)?.dataset.v; }
 function openDialog(html, setup){
   return new Promise(res=>{
-    const d=document.createElement('div'); d.className='dlg'; d.innerHTML=html;
-    const done=v=>{ d.remove(); document.removeEventListener('keydown',key,true); res(v); };
-    const key=e=>{ if(e.key==='Escape'){ e.preventDefault(); e.stopPropagation(); done(null); }
-      else if(e.key==='Enter'&&e.target.tagName!=='BUTTON'&&e.target.tagName!=='TEXTAREA'){ e.preventDefault(); e.stopPropagation(); d.querySelector('[data-act=ok]')?.click(); } };
+    const {d,close}=dialogFrame(html,{onClose:res, onKey:e=>{
+      if(e.key==='Enter'&&e.target.tagName!=='BUTTON'&&e.target.tagName!=='TEXTAREA'){ e.preventDefault(); e.stopPropagation(); d.querySelector('[data-act=ok]')?.click(); } }});
     d.querySelectorAll('.seg').forEach(sg=>sg.addEventListener('click',e=>{ const b=e.target.closest('button'); if(!b||b.disabled) return; segPick(d,sg.dataset.k,b.dataset.v); d.dispatchEvent(new Event('change')); }));
-    d.querySelector('[data-act=cancel]')?.addEventListener('click',()=>done(null));
-    d.addEventListener('pointerdown',e=>{ if(e.target===d) done(null); });
-    document.addEventListener('keydown',key,true);
-    document.body.appendChild(d);
-    setup(d,done);
+    setup(d,close);
   });
 }
 /* which pages: all · selected · current · a typed range */
@@ -5971,19 +5944,12 @@ function pagesFrom(d){
   if(w==='range'){ const r=parseRanges(d.querySelector('[data-k=range]').value,pages.length); return r?r.flatMap(([a,b])=>pages.slice(a,b+1)):null; }
   return [...pages];
 }
-async function renderPagePicture(p,dpi,fmt,q=.92){
-  const d=dispSize(p), want=dpi/72;
-  const scale=Math.min(want,16000/Math.max(d.w,d.h),Math.sqrt(60e6/(d.w*d.h)));
-  const page=await p.src.pdf.getPage(p.srcIndex+1), vp=page.getViewport({scale, rotation:totalRot(p)});
-  const cv=document.createElement('canvas'); cv.width=Math.max(1,Math.floor(vp.width)); cv.height=Math.max(1,Math.floor(vp.height));
-  const c=cv.getContext('2d'); c.fillStyle='#fff'; c.fillRect(0,0,cv.width,cv.height);
-  await page.render({canvasContext:c, viewport:vp, ...occOf(p)}).promise;
-  c.setTransform(scale,0,0,scale,0,0); drawPageMarks(c,p);
-  const blob=await new Promise(r=>cv.toBlob(r,fmt==='png'?'image/png':'image/jpeg',q)); cv.width=cv.height=0;
-  return {data:new Uint8Array(await blob.arrayBuffer()), reduced:scale<want-1e-6};
+async function renderPagePicture(p,dpi,fmt,q=.92,maxArea=60e6){
+  const d=dispSize(p), want=dpi/72, scale=Math.min(want,16000/Math.max(d.w,d.h),Math.sqrt(maxArea/(d.w*d.h)));
+  return {data:await canvasBytes(await pageCanvas(p,scale), fmt==='png'?'image/png':'image/jpeg', q), reduced:scale<want-1e-6};
 }
 let exportPref={fmt:'png', dpi:'150'};
-try{ Object.assign(exportPref, JSON.parse(localStorage.getItem('wy-export')||'{}')); }catch(e){}
+loadPref('wy-export',exportPref);
 async function exportImagesDialog(preset){
   if(!pages.length) return;
   commitOpen();
@@ -6002,7 +5968,7 @@ async function exportImagesDialog(preset){
       d.querySelector('[data-act=ok]').onclick=()=>{ const l=pagesFrom(d); if(!l||!l.length){ err.hidden=false; rng.focus(); return; } done({list:l, fmt:segVal(d,'fmt'), dpi:+segVal(d,'dpi')}); };
     });
   if(!r) return;
-  exportPref={fmt:r.fmt, dpi:String(r.dpi)}; try{ localStorage.setItem('wy-export',JSON.stringify(exportPref)); }catch(e){}
+  exportPref={fmt:r.fmt, dpi:String(r.dpi)}; savePref('wy-export',exportPref);
   const ext=r.fmt==='png'?'png':'jpg', files=[], name=baseName, N=pages.length, nos=r.list.map(p=>pages.indexOf(p)+1); let reduced=false;
   r.list=frozen(r.list);
   try{
@@ -6147,7 +6113,7 @@ async function mergeDialog(){
    optionally "สำเนาถูกต้อง" + signature + name. The parts are ordinary objects (adjustable afterwards),
    marked cross:true so saving reminds that only the safe save keeps them from being removed.          */
 let crossOpts={purpose:'', date:true, certify:true, name:'', sig:'', color:'#1D4ED8'};
-try{ Object.assign(crossOpts, JSON.parse(localStorage.getItem('wy-cross')||'{}')); }catch(e){}
+loadPref('wy-cross',crossOpts);
 const CROSS_COLORS=[['น้ำเงิน','#1D4ED8'],['ดำ','#111827'],['แดง','#DC2626']];
 const thaiDateLong=()=>thFmt(dateFor('cross'),'long');
 function crossPurpose(s){                           // -> 1 or 2 lines: "ใช้สำหรับ …" … "… เท่านั้น"
@@ -6210,8 +6176,7 @@ function applyCross(p,R,o,sig){
   const list=crossMarks(R,o,dispSize(p),sig), g=newGid();
   list.forEach(a=>a.g=g);                            // one group: moves and scales as a whole
   p.annots.push(...list);
-  selText=selImg=selShape=selMulti=null;
-  const k=pages.indexOf(p); if(k===current) redrawOverlay(); refreshThumbCanvas(k);
+  const k=pages.indexOf(p); if(k===current){ clearSel(); redrawOverlay(); } refreshThumbCanvas(k);
   return list;
 }
 function finishCrossBox(m){
@@ -6249,9 +6214,7 @@ async function crossDialog(){
       if(o.sig&&!sigs.some(s=>s.id===o.sig)) o.sig='';
       $q('purpose').value=o.purpose; $q('date').checked=o.date; $q('certify').checked=o.certify; $q('name').value=o.name; $q('sig').value=o.sig;
       const dc=dateControl('cross',()=>pv(),true); $q('dateCtl').appendChild(dc);
-      const row=$q('clr');
-      for(const [nm,c] of CROSS_COLORS){ const b=document.createElement('button'); b.className='dotc'+(c===o.color?' on':''); b.style.background=c; b.title=nm;
-        b.onclick=()=>{ o.color=c; row.querySelectorAll('.dotc').forEach(x=>x.classList.toggle('on',x===b)); pv(); }; row.appendChild(b); }
+      dotRow($q('clr'), CROSS_COLORS.map(([nm,c])=>[c,nm]), o.color, k=>{ o.color=k; pv(); });
       const cv=d.querySelector('.crossPv'), c=cv.getContext('2d');
       let sig=null;
       const pv=async()=>{
@@ -6267,7 +6230,7 @@ async function crossDialog(){
         drawAnnots(c,crossMarks(R,o,{w:PW,h:256},sig));
       };
       d.addEventListener('input',pv); d.addEventListener('change',pv); pv();
-      const go=mode=>{ pv().then(()=>{ crossOpts={...o}; try{ localStorage.setItem('wy-cross',JSON.stringify(crossOpts)); }catch(e){} done({mode,o:{...o},sig}); }); };
+      const go=mode=>{ pv().then(()=>{ crossOpts={...o}; savePref('wy-cross',crossOpts); done({mode,o:{...o},sig}); }); };
       d.querySelector('[data-act=ok]').onclick=()=>go('box');
       d.querySelector('[data-act=page]').onclick=()=>go('page');
       $q('purpose').addEventListener('keydown',e=>{ if(e.key==='Enter'&&$q('purpose').value.includes('\n')) e.preventDefault(); });   // two lines at most
@@ -6337,7 +6300,7 @@ async function safeSaveDialog(only=null){            // only: just these pages (
 }
 
 /* ---------------- right-click menus ---------------- */
-thumbsAside().addEventListener('contextmenu',e=>{
+$('sidebar').addEventListener('contextmenu',e=>{
   const el=e.target.closest('.thumb'); if(!el||!pages.length) return;
   e.preventDefault();
   const i=[...thumbList.children].indexOf(el), p=pages[i]; if(!p) return;
@@ -6361,7 +6324,6 @@ thumbsAside().addEventListener('contextmenu',e=>{
     {label:`ลบ${w}`, disabled:n>=pages.length, action:()=>deletePages(list)},
   ]);
 });
-function thumbsAside(){ return $('sidebar'); }
 viewerEl.addEventListener('contextmenu',e=>{
   if(!pages.length||!e.target.closest?.('.slot')) return;
   e.preventDefault();
@@ -6385,7 +6347,7 @@ viewerEl.addEventListener('contextmenu',e=>{
     else if(ml&&!isGrouped(ml)&&(ml.includes(piece)||inRect(multiBox(ml),pos()))) items.push(
       {head:`เลือกไว้ ${ml.length} ชิ้น`},
       {label:'รวมเป็นกลุ่ม', key:'Ctrl+G', action:groupSel},
-      {label:'ลบที่เลือก', key:'Del', action:deleteMulti},
+      {label:'ลบที่เลือก', key:'Del', action:deleteSel},
       {sep:true});
   }
   if(selTxt) items.push(
@@ -6398,13 +6360,13 @@ viewerEl.addEventListener('contextmenu',e=>{
     {sep:true});
   if(hitI) items.push(
     {head:'รูปภาพ'},
-    {label:'หมุนรูปซ้าย 90°', action:async()=>{ await go(); setTool('select'); selImg=hitI; turnImg(-90); }},
-    {label:'หมุนรูปขวา 90°', action:async()=>{ await go(); setTool('select'); selImg=hitI; turnImg(90); }},
-    {label:'ลบรูป', key:'Del', action:async()=>{ await go(); setTool('select'); selImg=hitI; deleteSelImg(); }},
+    {label:'หมุนรูปซ้าย 90°', action:async()=>{ await go(); setTool('select'); selectSet([hitI]); turnImg(-90); }},
+    {label:'หมุนรูปขวา 90°', action:async()=>{ await go(); setTool('select'); selectSet([hitI]); turnImg(90); }},
+    {label:'ลบรูป', key:'Del', action:async()=>{ await go(); setTool('select'); selectSet([hitI]); deleteSel(); }},
     {sep:true});
   if(hitS) items.push(
     {head:'รูปทรง'},
-    {label:'เลือกเพื่อแก้ไข', sub:'ย้าย ย่อขยาย เปลี่ยนสีและความหนา', action:async()=>{ await go(); setTool('select'); selShape=hitS; redrawOverlay(); updateTextUI(); }},
+    {label:'เลือกเพื่อแก้ไข', sub:'ย้าย ย่อขยาย เปลี่ยนสีและความหนา', action:async()=>{ await go(); setTool('select'); selectSet([hitS]); redrawOverlay(); }},
     ...(isBoxShape(hitS)?[['ไม่มีสีพื้น',false],['สีพื้นโปร่ง','shade'],['สีพื้นทึบ','solid']].map(([label,m])=>({label, checked:(hitS.fill===true?'shade':hitS.fill||false)===m,
         action:()=>{ pushUndo(pages[k]); if(m) hitS.fill=m; else delete hitS.fill; changed(); }})):[]),
     {label:'ลบรูปทรง', key:'Del', action:()=>{ pushUndo(pages[k]); pages[k].annots=pages[k].annots.filter(x=>x!==hitS); if(selShape===hitS) selShape=null; changed(); }},
@@ -6420,12 +6382,12 @@ viewerEl.addEventListener('contextmenu',e=>{
   }
   if(hit) items.push(
     {head:'ข้อความ'},
-    {label:'แก้ไขข้อความ', action:async()=>{ await go(); setTool('text'); selText=hit; openTextInput({x:hit.x,y:hit.y},hit); }},
-    {label:'หมุนข้อความซ้าย 90°', key:'Ctrl+[', action:async()=>{ await go(); setTool('text'); selText=hit; turnText(-90); }},
-    {label:'หมุนข้อความขวา 90°', key:'Ctrl+]', action:async()=>{ await go(); setTool('text'); selText=hit; turnText(90); }},
-    ...(hit.rot?[{label:'ตั้งข้อความตรง (0°)', sub:'ตอนนี้ '+fmtDeg(hit.rot), action:async()=>{ await go(); setTool('text'); selText=hit; turnText(0,0); }}]:[]),
+    {label:'แก้ไขข้อความ', action:async()=>{ await go(); setTool('text'); selectSet([hit]); openTextInput({x:hit.x,y:hit.y},hit); }},
+    {label:'หมุนข้อความซ้าย 90°', key:'Ctrl+[', action:async()=>{ await go(); setTool('text'); selectSet([hit]); turnText(-90); }},
+    {label:'หมุนข้อความขวา 90°', key:'Ctrl+]', action:async()=>{ await go(); setTool('text'); selectSet([hit]); turnText(90); }},
+    ...(hit.rot?[{label:'ตั้งข้อความตรง (0°)', sub:'ตอนนี้ '+fmtDeg(hit.rot), action:async()=>{ await go(); setTool('text'); selectSet([hit]); turnText(0,0); }}]:[]),
     {label:hit.bg?'เอาพื้นหลังออก':'ใส่พื้นหลังขาวทึบ', action:()=>{ pushUndo(pages[k]); if(hit.bg) delete hit.bg; else hit.bg='#FFFFFF'; changed(); }},
-    {label:'ลบข้อความ', key:'Del', action:async()=>{ await go(); setTool('text'); selText=hit; deleteSelText(); }},
+    {label:'ลบข้อความ', key:'Del', action:async()=>{ await go(); setTool('text'); selectSet([hit]); deleteSel(); }},
     {sep:true});
   items.push(
     {head:`หน้า ${k+1}`},
